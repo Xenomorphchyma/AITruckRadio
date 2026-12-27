@@ -26,7 +26,7 @@ def music_speech_crossfade_command(
     overlap = max(0.15, min(float(overlap_sec), duration - 0.05))
     start = max(0.0, duration - overlap)
     music_gain = max(0.0, min(float(music_volume), 2.0))
-    speech_gain = max(0.1, min(float(speech_volume), 3.0))
+    speech_gain = max(0.0, min(float(speech_volume), 3.0))
     bitrate = max(64, min(int(bitrate_kbps), 320))
     filter_complex = (
         f"[0:a]atrim=duration={overlap:.3f},asetpts=PTS-STARTPTS,"

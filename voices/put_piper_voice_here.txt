@@ -1,10 +1,6 @@
-Optional Piper voice files can live here.
+Run scripts\maintenance\install_piper_windows.bat from the project root to install
+Piper in .venv and download the Ruslan and Irina voices to this folder.
+Keep each .onnx file together with its matching .onnx.json file.
 
-Recommended Russian voice for the MVP:
-  ru_RU-ruslan-medium.onnx
-  ru_RU-ruslan-medium.onnx.json
-
-Easiest setup:
-  run install_piper_windows.bat
-
-This installs piper-tts only into the local .venv and patches config.json to use Piper.
+The installer preserves your current settings. Select Piper in the Voice
+section of the panel to use it as the primary speech engine.

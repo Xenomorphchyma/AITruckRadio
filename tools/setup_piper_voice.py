@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import urllib.parse
@@ -9,7 +8,6 @@ import urllib.request
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-CONFIG_PATH = BASE_DIR / "config.json"
 VOICES_DIR = BASE_DIR / "voices"
 CACHE_DIR = BASE_DIR / "cache"
 
@@ -88,61 +86,6 @@ def ensure_voices() -> None:
         ensure_voice(voice, info["folder"])
 
 
-def patch_config() -> None:
-    if CONFIG_PATH.exists():
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    else:
-        cfg = {}
-    cfg.update({
-        "tts_backend": "piper",
-        "piper_python": ".venv\\Scripts\\python.exe",
-        "piper_voice": "ru_RU-ruslan-medium",
-        "piper_data_dir": "voices",
-        "piper_model": "voices/ru_RU-ruslan-medium.onnx",
-        "piper_extra_args": [],
-        "tts_dialogue_split_hosts": True,
-        "tts_speak_host_names": False,
-    })
-
-    default_hosts = [
-        {
-            "name": "Максим",
-            "aliases": ["Макс"],
-            "persona": "спокойный дорожный ведущий, говорит тепло, уверенно и по делу, без лишней театральности",
-            "piper_voice": "ru_RU-ruslan-medium",
-            "piper_model": "voices/ru_RU-ruslan-medium.onnx",
-            "silero_speaker": "aidar",
-        },
-        {
-            "name": "Ирина",
-            "aliases": ["Лина", "Ира"],
-            "persona": "живая соведущая, добавляет лёгкий юмор, атмосферу дороги и короткие наблюдения",
-            "piper_voice": "ru_RU-irina-medium",
-            "piper_model": "voices/ru_RU-irina-medium.onnx",
-            "silero_speaker": "xenia",
-        },
-    ]
-    hosts = cfg.get("hosts")
-    if not isinstance(hosts, list) or len(hosts) < 2:
-        cfg["hosts"] = default_hosts
-    else:
-        for i, defaults in enumerate(default_hosts):
-            if i < len(hosts) and isinstance(hosts[i], dict):
-                if hosts[i].get("name") == "Макс":
-                    hosts[i]["name"] = "Максим"
-                if hosts[i].get("name") == "Лина":
-                    hosts[i]["name"] = "Ирина"
-                hosts[i].setdefault("name", defaults["name"])
-                hosts[i].setdefault("aliases", defaults.get("aliases", []))
-                hosts[i].setdefault("persona", defaults["persona"])
-                hosts[i]["piper_voice"] = defaults["piper_voice"]
-                hosts[i]["piper_model"] = defaults["piper_model"]
-        cfg["hosts"] = hosts
-
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    log("config.json switched to Piper with separate host voices.")
-
-
 def test_voice(voice: str, text: str) -> None:
     CACHE_DIR.mkdir(exist_ok=True)
     out_wav = CACHE_DIR / f"piper_test_{voice}.wav"
@@ -157,16 +100,15 @@ def test_voice(voice: str, text: str) -> None:
 
 
 def test_piper() -> None:
-    test_voice("ru_RU-ruslan-medium", "Проверка голоса Максима. В эфире AI Дальнобой FM.")
+    test_voice("ru_RU-ruslan-medium", "Проверка голоса Максима. В эфире наша радиостанция.")
     test_voice("ru_RU-irina-medium", "Проверка голоса Ирины. Следующий трек уже выходит на трассу.")
 
 
 def main() -> int:
     try:
         ensure_voices()
-        patch_config()
         test_piper()
-        log("Piper is ready.")
+        log("Piper is ready. Current radio settings preserved.")
         return 0
     except Exception as e:
         log(f"ERROR: {e}")

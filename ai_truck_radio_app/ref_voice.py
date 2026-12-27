@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import difflib
 import gc
-import io
 import re
 import os
 import shutil
@@ -12,11 +11,13 @@ import tempfile
 import threading
 import unicodedata
 import wave
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ai_truck_radio_app.config import BASE_DIR
+from ai_truck_radio_app.config import BASE_DIR, find_ffprobe, run_subprocess
 
 
 ALLOWED_AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".oga", ".opus", ".aac", ".wma"}
@@ -73,18 +74,6 @@ _TRANSLIT = str.maketrans(
         "я": "ya",
     }
 )
-
-
-@dataclass
-class ReferenceResult:
-    target_type: str
-    host_index: Optional[int]
-    ref_audio: str
-    ref_text_file: str
-    ref_text: str
-    asr_model: str
-    asr_ok: bool
-    asr_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -409,7 +398,7 @@ def _reference_audio_error(cfg: Dict[str, Any], audio_path: Path) -> str:
                 frames = wav_file.getnframes()
                 duration = frames / rate if rate > 0 else 0.0
         except (EOFError, wave.Error) as exc:
-            return f"Повреждённый WAV-файл: {exc}"
+            return f"Reference WAV повреждён: {exc}"
         min_duration = max(0.2, float(cfg.get("reference_asr_min_audio_sec", 0.8) or 0.8))
         max_duration = max(min_duration, float(cfg.get("reference_asr_max_audio_sec", 90.0) or 90.0))
         if duration < min_duration:
@@ -419,62 +408,81 @@ def _reference_audio_error(cfg: Dict[str, Any], audio_path: Path) -> str:
     return ""
 
 
-def write_reference_files(
-    target_type: str,
-    name: str,
-    filename: str,
-    data: bytes,
-    ref_text: str,
-    *,
-    expected_language: str = "ru",
-) -> tuple[str, str]:
+@dataclass(frozen=True)
+class UploadedReference:
+    audio: str
+    sidecar: str
+    text: str
+    transcribed: bool
+    warning: str
+
+
+@contextmanager
+def reference_upload(
+    cfg: Dict[str, Any], target_type: str, name: str, filename: str, data: bytes, manual_text: str,
+    *, backend: str = "manual", level: str = "", transcribe: bool = False,
+) -> Iterator[UploadedReference]:
+    """Prepare an immutable pair. Publish only by changing the profile after validation."""
     ext = Path(filename or "").suffix.lower()
     if ext not in ALLOWED_AUDIO_EXTS:
-        raise ValueError("Поддерживаются только аудиофайлы: wav, mp3, flac, m4a, ogg, opus, aac, wma.")
-    if not data:
-        raise ValueError("Файл reference-аудио пустой.")
-    if len(data) > 80 * 1024 * 1024:
-        raise ValueError("Reference-аудио слишком большое. Лучше загрузить короткий фрагмент до 80 МБ.")
-    if ext == ".wav":
-        try:
-            with wave.open(io.BytesIO(data), "rb") as wav_file:
-                rate = wav_file.getframerate()
-                duration = wav_file.getnframes() / rate if rate > 0 else 0.0
-        except (EOFError, wave.Error) as exc:
-            raise ValueError(f"Reference WAV повреждён: {exc}") from exc
-        if duration < 0.2:
-            raise ValueError(f"Reference WAV слишком короткий: {duration:.2f} сек.")
-        if duration > 180.0:
-            raise ValueError(f"Reference WAV слишком длинный: {duration:.1f} сек.")
-    prepared_text = ""
-    if str(ref_text or "").strip():
-        transcript = validate_reference_transcript(ref_text, expected_language=expected_language)
+        raise ValueError("Неподдерживаемый формат аудиофайла.")
+    if not data or len(data) > 80 * 1024 * 1024:
+        raise ValueError("Загрузите непустую запись размером до 80 МБ.")
+    prefix = "guest" if target_type == "guest" else "host"
+    directory = references_dir()
+    stem = f"{prefix}_{safe_voice_slug(name, prefix)}_ref_"
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".upload-") as tmp:
+        staged = Path(tmp) / ("sample" + ext)
+        staged.write_bytes(data)
+        error = _reference_audio_error(cfg, staged)
+        if error:
+            raise ValueError(error)
+        if ext != ".wav":
+            probe = run_subprocess([
+                find_ffprobe(cfg), "-v", "error", "-protocol_whitelist", "file",
+                "-select_streams", "a:0", "-show_entries", "stream=codec_type",
+                "-of", "default=nokey=1:noprint_wrappers=1", str(staged),
+            ], timeout=15)
+            if probe.returncode or probe.stdout.strip() != "audio":
+                raise ValueError("FFprobe не обнаружил аудиодорожку в записи.")
+
+        text, warning = manual_text, ""
+        if transcribe:
+            text, ok, warning = transcribe_reference_audio(
+                cfg, staged, manual_text=manual_text, backend=backend, level=level
+            )
+            if not ok:
+                raise ValueError((warning or "Распознавание не удалось.") +
+                                 " Прежний голос сохранён. Проверьте запись или выберите ручной ввод текста.")
+        transcript = validate_reference_transcript(text, expected_language=str(cfg.get("reference_asr_language") or "ru"))
         if not transcript.ok:
             raise ValueError("Reference-текст отклонён: " + transcript.error)
-        prepared_text = transcript.text
+        staged_text = staged.with_suffix(".txt")
+        staged_text.write_text(transcript.text, encoding="utf-8")
 
-    slug = safe_voice_slug(name, "guest" if target_type == "guest" else "host")
-    prefix = "guest" if target_type == "guest" else "host"
-    audio_path = references_dir() / f"{prefix}_{slug}_ref{ext}"
-    text_path = audio_path.with_suffix(".txt")
-    # Replace both user-facing files atomically; a crash cannot leave a partial
-    # audio/text pair that the TTS worker later consumes.
-    def atomic_write(path: Path, content: bytes) -> None:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".upload", dir=str(path.parent))
-        tmp = Path(tmp_name)
+        # A random suffix keeps previous profiles and concurrent uploads valid.
+        audio = directory / (stem + Path(tmp).name.removeprefix(".upload-") + ext)
+        sidecar = audio.with_suffix(".txt")
+        if audio.exists() or sidecar.exists():
+            raise FileExistsError("Повторите загрузку под другим именем.")
+        staged.rename(audio)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
+            staged_text.rename(sidecar)
+            yield UploadedReference(rel_path(audio), rel_path(sidecar), transcript.text, transcribe, warning)
         except Exception:
-            tmp.unlink(missing_ok=True)
+            audio.unlink(missing_ok=True)
+            sidecar.unlink(missing_ok=True)
             raise
 
-    atomic_write(audio_path, data)
-    atomic_write(text_path, prepared_text.encode("utf-8"))
-    return rel_path(audio_path), rel_path(text_path)
+
+def write_reference_files(
+    target_type: str, name: str, filename: str, data: bytes, ref_text: str,
+    *, expected_language: str = "ru",
+) -> tuple[str, str]:
+    with reference_upload(
+        {"reference_asr_language": expected_language}, target_type, name, filename, data, ref_text,
+    ) as pair:
+        return pair.audio, pair.sidecar
 
 
 def _transcribe_reference_pass(
@@ -704,8 +712,8 @@ def _transcribe_reference_gigaam(
         import gigaam  # type: ignore
     except Exception as exc:
         return "", False, (
-            "GigaAM не установлен. Установите официальный пакет salute-developers/GigaAM "
-            "в основное окружение приложения (pip install -e .[torch]). "
+            "Для GigaAM нужен Git. Из корня проекта выполните "
+            r".venv\Scripts\python.exe -m pip install -r requirements-optional-gigaam.txt "
             f"({exc})"
         )
     keep_loaded = bool(cfg.get("reference_asr_keep_model_loaded", False))

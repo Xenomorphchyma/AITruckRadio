@@ -107,13 +107,21 @@ class ApiConfigSecurityTests(unittest.TestCase):
         self.assertEqual(DEFAULT_CONFIG["time_context_chance"], self.engine.cfg["time_context_chance"])
         self.assertEqual(DEFAULT_CONFIG["reference_asr_review_consensus_similarity"], self.engine.cfg["reference_asr_review_consensus_similarity"])
 
-        status, data = self.post("/api/save_config", {"f5_tts_seed": "-1"})
-        self.assertEqual(200, status)
-        self.assertTrue(data["ok"])
-        self.assertEqual(-1, self.engine.cfg["f5_tts_seed"])
-        status, data = self.post("/api/save_config", {"f5_tts_seed": "-2"})
+    def test_all_numeric_defaults_round_trip_through_http(self):
+        values = {k: v for k, v in DEFAULT_CONFIG.items() if type(v) in (int, float)}
+        status, data = self.post("/api/save_config", values)
+        self.assertEqual(200, status, data)
+        self.assertEqual(values, data["updates"])
+        for key, value in values.items():
+            self.assertIs(type(data["updates"][key]), type(value), key)
+        status, data = self.post("/api/save_config", {"omnivoice_steps": "1.5"})
         self.assertEqual(400, status)
         self.assertFalse(data["ok"])
+
+    def test_retired_and_unknown_keys_are_ignored(self):
+        status, data = self.post("/api/save_config", {"f5_tts_seed": "-1", "unknown_key": "a"})
+        self.assertEqual(200, status)
+        self.assertEqual({}, data["updates"])
 
     def test_malformed_host_profiles_are_rejected(self):
         status, data = self.post("/api/save_config", {"hosts_json": "{broken"})

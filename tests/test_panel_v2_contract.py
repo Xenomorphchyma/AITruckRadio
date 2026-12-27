@@ -158,8 +158,7 @@ def test_settings_resets_switches_and_profiles_have_explicit_ui_contracts() -> N
     assert "updateAllFormDirtyStates()" in page
     assert "border-radius: 999px; background: #d8dee7" in page
     assert ".check-main input:focus-visible ~ .switch-ui" in page
-    assert "reference-auto-toggle" in page
-    assert ".voice-upload-grid .reference-auto-toggle" in page
+    assert 'referenceManualText' in page
     assert 'id="settingsProfilesDialog"' in page
     assert 'id="settingsProfileSelect"' in page
     assert 'id="createSettingsProfileBtn"' in page

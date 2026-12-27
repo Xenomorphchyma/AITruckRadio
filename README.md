@@ -1,182 +1,90 @@
 # AI Truck Radio
 
-[![Quality](https://github.com/Xenomorphchyma/AITruckRadio/actions/workflows/quality.yml/badge.svg)](https://github.com/Xenomorphchyma/AITruckRadio/actions/workflows/quality.yml)
+[Инструкция на русском языке](README_RU.md) · [Quick start](#quick-start-on-windows) · [Documentation](#documentation)
 
-Локальная радиостанция для Windows с музыкальным эфиром, несколькими ИИ-ведущими, планированием программы, синтезом речи и веб-панелью управления.
+[![Quality](https://github.com/Xenomorphchyma/AITruckRadio/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Xenomorphchyma/AITruckRadio/actions/workflows/quality.yml) · [MIT license](LICENSE)
 
-Проект собирает непрерывный MP3-поток из вашей музыки и речевых блоков. Текст ведущих генерируется локальной моделью через LM Studio, голоса озвучиваются через OmniVoice или резервные TTS-движки, а готовый эфир можно слушать в браузере или добавить в Euro Truck Simulator 2 как интернет-радио.
+Turn your music library into a radio station for **Euro Truck Simulator 2**, your browser or any player that accepts an MP3 stream. The station keeps playing when you disconnect. Tune back in and you’ll hear whatever is on air.
 
-> Проект находится в активной разработке и ориентирован на локальный запуск. Облачный сервер, публичный хостинг потока и готовые модели в репозиторий не входят.
+Start with music alone, then add hosts who introduce tracks, read the news or chat between songs.
 
-## Идея проекта
+**The web panel and default host dialogue are in Russian.** The steps below include English translations of the controls.
 
-AI Truck Radio задуман как персональная автономная радиостанция, а не как обычный музыкальный плеер с редкими AI-вставками. Пользователь даёт системе собственную фонотеку, выбирает ведущих и характер эфира, а приложение само собирает непрерывную программу: ставит музыку, готовит подводки, распределяет роли между голосами, добавляет новости и рубрики, синтезирует речь и сводит всё в единый MP3-поток.
+![AI Truck Radio on Windows showing the current song, the next three tracks and the station controls in a sample broadcast](docs/radio-panel.png)
 
-Главная цель — получить ощущение живого радио, которое меняется вместе с музыкой и текущим контекстом, но остаётся управляемым. Перед выходом ведущие знают, какой трек закончился и какой прозвучит следующим, актуальное локальное время, разрешённые сведения о погоде, проверенные новости, профили композиций и недавнюю историю разговора. Модель не управляет эфиром напрямую: она пишет текст внутри подготовленного приложением сценария, а движок проверяет структуру, роли, повторы и нежелательные выдумки перед озвучиванием.
+## Quick start on Windows
 
-Проект строится вокруг пяти принципов:
+On Windows 10 or 11, install **Python 3.13**, **FFmpeg** and **FFprobe**. Add them to `PATH`. You can play music without any AI models.
 
-1. **Локальность и приватность.** Музыка, голоса, конфигурация и модели остаются на компьютере пользователя. Облачный API не является обязательной частью системы.
-2. **Отделение фактов от творчества.** Новости и сведения о треках должны опираться на прочитанные источники. Свободные ассоциации допустимы только там, где они не выдаются за проверенный факт.
-3. **Редакторский контроль.** План можно просмотреть, переставить, отредактировать, переозвучить или удалить до начала эфира. Сомнительные новости не публикуются автоматически.
-4. **Работа на разном оборудовании.** Сильная reasoning-модель может готовить сложный план заранее, а компактная локальная модель — писать короткие Live-вставки. При нехватке памяти тяжёлые ASR и TTS-компоненты можно запускать отдельно и выгружать после использования.
-5. **Деградация без остановки эфира.** Если LM Studio, интернет или основной TTS временно недоступны, радио должно объяснить проблему в панели и использовать безопасный fallback, а не молча зависнуть или начать выдумывать данные.
+1. Choose **Code → Download ZIP** and extract the archive. Put a few MP3 or FLAC files in the `music` folder next to `setup_windows.bat`. Create the folder if needed.
+2. Open Command Prompt (`cmd.exe`) in the project folder. Run each command in turn and leave the last one running.
 
-Название сохранило связь с первоначальным сценарием использования в Euro Truck Simulator 2, однако само приложение не привязано к игре. Поток можно слушать в браузере, локальной сети при безопасной настройке или подключать к любому проигрывателю, который принимает обычный MP3-stream.
+   ```bat
+   ffmpeg -version
+   ffprobe -version
+   setup_windows.bat
+   run_radio.bat
+   ```
 
-## Возможности
+3. Open the [control panel](http://127.0.0.1:8765/). In **Голос** (Voice), set **Движок озвучки** (Speech engine) to **Выключено** (Off) or **Windows SAPI** for a system voice. Click **Сохранить голос** (Save voice settings).
+4. To skip the default news download, open **Музыка** (Music) → **Новости и проверка** (News and verification), uncheck **Собирать новости из интернета** (Fetch news online) and click **Сохранить** (Save).
+5. Go to **Эфир** (On air), select **Live** and click **Включить эфир** (Start broadcast). Press **▶** at the bottom of the panel or open the [MP3 stream](http://127.0.0.1:8765/stream.mp3) in a player.
 
-- современная локальная веб-панель: эфир, план, музыка, новости, ведущие, рубрики, голос и система;
-- два режима работы: генерация блоков по ходу эфира и заранее подготовленный план;
-- несколько ведущих с отдельными именами, характерами, частотой появления и голосами;
-- генерация разговоров через OpenAI-совместимый API LM Studio;
-- основной TTS через OmniVoice с reference-голосами;
-- резервные варианты озвучивания через Windows SAPI и Piper;
-- распознавание reference-аудио через Whisper или GigaAM с уровнями качества;
-- интернет-исследование треков с проверкой источников и защитой от выдуманных фактов;
-- новостной агент с проверкой источников, историей, фильтром повторов и локальным fallback-файлом;
-- гороскопы, загадки, игры, приветы, погода и гостевые включения;
-- подготовка, просмотр, редактирование и перестановка элементов плана до запуска;
-- сведение музыки, речи, подложек, джинглов и station ID через FFmpeg;
-- локальный поток `stream.mp3`, подходящий для браузера и ETS2;
-- профили настроек, диагностика зависимостей и безопасное восстановление значений по умолчанию.
+Click **Выключить эфир** (Stop broadcast) to take the station off air. Press `Ctrl+C` in Command Prompt to shut down the server.
 
-## Что потребуется
+## Listen in Euro Truck Simulator 2
 
-| Компонент | Назначение | Обязателен |
-|---|---|---:|
-| Windows 10/11 | Основная поддерживаемая система | Да |
-| Python 3.13 | Приложение и панель | Да |
-| FFmpeg и FFprobe | Сведение и анализ аудио | Да |
-| Музыкальные файлы | Содержимое эфира | Да |
-| LM Studio | Генерация реплик и исследования | Нет |
-| OmniVoice | Основной нейроголос и клонирование | Нет |
-| Whisper или GigaAM | Получение текста из reference-аудио | Нет |
-| Видеокарта с CUDA | Ускорение OmniVoice и тяжёлых ASR-моделей | Нет |
+Keep the station running on the same PC as the game. Run `print_ets2_line.bat` and copy the station entry into the game’s radio list. Replace `999` in `stream_data[999]` with the index of the entry you’re editing. The script leaves the game files untouched.
 
-Без LM Studio приложение использует резервные реплики. Без OmniVoice можно оставить Windows SAPI или установить Piper. Reference-текст также разрешено вводить вручную без ASR.
+## Choose how to run a show
 
-## Быстрый старт
+| Mode | How it works |
+| --- | --- |
+| **Live** | The station prepares the next segment while a song plays. If a host announces a track, the station reserves it to play next. |
+| **Плановый** (Planned) | Open **План** (Show plan) to generate a show in advance. Reorder segments, edit the hosts’ lines and listen to a new recording before it airs. |
 
-### 1. Установка
+In **Ведущие** (Hosts), choose who opens the show and how often each person joins a conversation. Add your own greetings in `data/greetings.txt` and news items in `data/news.txt`. FFmpeg mixes the music, voices, jingles and background audio.
 
-```bat
-git clone https://github.com/Xenomorphchyma/AITruckRadio.git
-cd AITruckRadio
-setup_windows.bat
-```
+## Add AI hosts
 
-Скрипт создаст основное окружение `.venv` и установит необходимые зависимости.
+**LM Studio writes the dialogue.** Load a text model in LM Studio and start its local server. Under **Система** (System) → **LM Studio**, click **Проверить LM Studio** (Check LM Studio), choose the model and click **Сохранить систему** (Save system settings). The default endpoint is `http://127.0.0.1:1234/v1`. If the model is unavailable, the station can use preset lines.
 
-### 2. Музыка
-
-Положите аудиофайлы в каталог `music/`. Поддерживаются `mp3`, `flac`, `wav`, `ogg`, `m4a`, `aac`, `opus` и `wma`.
-
-### 3. Запуск панели
-
-```bat
-run_radio.bat
-```
-
-Откройте [http://127.0.0.1:8765/](http://127.0.0.1:8765/) и нажмите **Включить эфир**. Сам сервер не запускает радио автоматически.
-
-Поток доступен по адресу:
-
-```text
-http://127.0.0.1:8765/stream.mp3
-```
-
-## LM Studio
-
-1. Загрузите подходящую instruct-модель в LM Studio.
-2. Включите Local Server с OpenAI-совместимым API.
-3. По умолчанию приложение ожидает сервер по адресу `http://127.0.0.1:1234/v1`.
-4. Выберите загруженную модель в разделе **Система** или **Голос** панели.
-
-Для небольшой локальной модели предусмотрены компактные промпты, ограничение контекста и повторные проверки структуры ответа. Рекомендуемые параметры находятся в [docs/LM_STUDIO_SETTINGS_RU.md](docs/LM_STUDIO_SETTINGS_RU.md).
-
-## Голоса и OmniVoice
-
-OmniVoice устанавливается в отдельное окружение, чтобы тяжёлые зависимости не конфликтовали с основным приложением:
+**OmniVoice reads the lines aloud.** This is the default speech engine. You can [reuse an existing installation](docs/OMNIVOICE_REUSE_ENV_RU.md) or install it separately. For a new installation, install Python 3.10 alongside Python 3.13, stop the radio server and run these commands. The voice test downloads the model on first use and works without a voice sample.
 
 ```bat
 scripts\omnivoice\install_omnivoice_windows.bat
-scripts\omnivoice\verify_omnivoice_windows.bat
-scripts\omnivoice\set_omnivoice_mode.bat
-scripts\tests\test_tts_windows.bat
+scripts\tests\test_omnivoice_design.bat
+run_radio.bat
 ```
 
-После установки OmniVoice можно запускать и останавливать прямо из панели. Для каждого ведущего разрешено загрузить собственный WAV-фрагмент и точный текст произнесённой фразы.
+In **Голос** (Voice), select **OmniVoice**, choose **Создать голос по описанию** (Design a voice from a description) and save. To clone a voice, provide a recording you have permission to use and an exact transcript. Whisper and GigaAM can transcribe the recording for you.
 
-Подробности: [docs/OMNIVOICE_CORE_RU.md](docs/OMNIVOICE_CORE_RU.md).
+OmniVoice reuses a complete local model when available. Otherwise it downloads a pinned revision. See [model setup and manual updates](docs/OMNIVOICE_CORE_RU.md) for details. Other speech options include **Piper** with a separately installed voice and experimental **LM Studio TTS** with a compatible `/v1/audio/speech` endpoint.
 
-## Распознавание reference-аудио
+## Settings and privacy
 
-Whisper:
+The first run creates `config.json`. See [the example configuration](config.example.json) for defaults. To try a different setup, stop the server and launch a separate configuration with its own profiles, speech cache and show plans.
 
 ```bat
-.venv\Scripts\python.exe -m pip install -r requirements-optional-asr.txt
+run_radio.bat --config ".tmp\demo.json" --cache-dir ".tmp\demo-cache"
 ```
 
-GigaAM для русской речи:
+Music, voice recordings and model caches are still shared by default. Keep personal settings, recordings and credentials out of public archives.
 
-```bat
-.venv\Scripts\python.exe -m pip install -r requirements-optional-gigaam.txt
-```
+The panel listens on `127.0.0.1` by default and has no built-in authentication. Keep it off the public internet. Model downloads, news, weather and track research can contact external services. The configured language model receives show context, which can include track titles, greetings and recent dialogue.
 
-В панели доступны уровни:
+## Documentation
 
-| Движок | Быстро | Баланс | Максимальная точность |
-|---|---|---|---|
-| Whisper | small | large-v3-turbo | large-v3 |
-| GigaAM | CTC | RNNT | сравнение RNNT и CTC |
+The detailed guides are in Russian.
 
-Модели хранятся локально в `.hf_cache/asr` и не добавляются в Git.
+- [Installation and troubleshooting](README_RU.md) · [Control panel and show planning](PROJECT_GUIDE_RU.md)
+- [LM Studio settings](docs/LM_STUDIO_SETTINGS_RU.md) · [OmniVoice setup](docs/OMNIVOICE_CORE_RU.md) · [Reusing an existing installation](docs/OMNIVOICE_REUSE_ENV_RU.md)
+- [News](docs/NEWS_AGENT_RU.md) · [Track profiles](docs/TRACK_PROFILES_RU.md) · [Games and guest segments](docs/ENTERTAINMENT_AGENT_RU.md)
+- [Architecture](docs/ARCHITECTURE_RU.md) · [Known limitations](docs/PROJECT_GAPS_RU.md)
 
-## Новости и факты о музыке
+## Development and tests
 
-Новостной агент собирает материалы из интернета, проверяет источник, дату, независимость доменов и повторы. Непроверенные результаты не отправляются в автоматический эфир. Если интернет или модель недоступны, используется локальный файл `data/news.txt`.
-
-Исследование треков работает похожим образом: модель формирует запросы, приложение читает найденные страницы, а эфирный текст строится только на полученной доказательной базе.
-
-- [Как устроен NewsAgent](docs/NEWS_AGENT_RU.md)
-- [Профили и исследование треков](docs/TRACK_PROFILES_RU.md)
-- [Рубрики и защита от повторов](docs/ENTERTAINMENT_AGENT_RU.md)
-
-## Структура проекта
-
-| Путь | Содержимое |
-|---|---|
-| `ai_truck_radio.py` | Точка запуска |
-| `ai_truck_radio_app/engine.py` | Эфирный цикл и планирование |
-| `ai_truck_radio_app/server.py` | HTTP API, панель и поток |
-| `ai_truck_radio_app/ui/` | Интерфейс панели |
-| `ai_truck_radio_app/lmstudio.py` | Работа с локальной моделью |
-| `ai_truck_radio_app/tts.py` | Оркестрация TTS |
-| `ai_truck_radio_app/ref_voice.py` | Reference-аудио, Whisper и GigaAM |
-| `ai_truck_radio_app/news_agent.py` | Сбор и проверка новостей |
-| `music/` | Пользовательская музыка |
-| `references/` | Локальные reference-голоса и расшифровки |
-| `cache/` | Планы, речь, история и runtime-кэш |
-| `tests/` | Автономные тесты без LM Studio и TTS |
-
-Полная карта модулей: [docs/ARCHITECTURE_RU.md](docs/ARCHITECTURE_RU.md).
-
-## Настройки и локальные данные
-
-При первом запуске создаётся `config.json`. Безопасный пример всех параметров находится в [config.example.json](config.example.json).
-
-Следующие данные намеренно не публикуются в Git:
-
-- `config.json` и сохранённые профили;
-- музыка и пользовательские звуковые файлы;
-- reference-аудио и голоса;
-- скачанные модели и виртуальные окружения;
-- готовая речь, планы и runtime-кэш.
-
-Это позволяет хранить личные голоса, медиатеку и локальные пути только на компьютере пользователя.
-
-## Проверки проекта
+After `setup_windows.bat`, run the checks from the project folder.
 
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
@@ -186,20 +94,8 @@ GigaAM для русской речи:
 .venv\Scripts\python.exe -m bandit -c pyproject.toml -r ai_truck_radio_app tools ai_truck_radio.py
 ```
 
-GitHub Actions дополнительно компилирует все Python-модули и проверяет репозиторий на случайно добавленные секреты. Тесты не требуют запущенных LM Studio, OmniVoice или FFmpeg.
+To hear the voice selected in `config.json`, run `scripts\tests\test_tts_windows.bat`. After a successful test, play `cache\test_tts_output.mp3`.
 
-## Документация
+## License
 
-- [README_RU.md](README_RU.md) — практическая инструкция по установке и проверкам;
-- [PROJECT_GUIDE_RU.md](PROJECT_GUIDE_RU.md) — карта функций и файлов;
-- [docs/ARCHITECTURE_RU.md](docs/ARCHITECTURE_RU.md) — архитектура;
-- [docs/PROJECT_GAPS_RU.md](docs/PROJECT_GAPS_RU.md) — известные ограничения;
-- [docs/OMNIVOICE_REUSE_ENV_RU.md](docs/OMNIVOICE_REUSE_ENV_RU.md) — повторное использование окружения OmniVoice.
-
-## Безопасность
-
-Панель по умолчанию слушает только `127.0.0.1`. Не открывайте её порт в интернет без отдельного reverse proxy, аутентификации и сетевых ограничений. Не добавляйте личные reference-голоса, медиатеку или рабочий `config.json` в публичный репозиторий.
-
-## Лицензия
-
-Исходный код распространяется по лицензии [MIT](LICENSE). Музыка, голоса, модели и другие материалы, которые пользователь добавляет локально, сохраняют собственные лицензии и не становятся частью лицензии проекта.
+The code is available under the [MIT License](LICENSE). Music, voice recordings and model weights are supplied separately and retain their own licenses.

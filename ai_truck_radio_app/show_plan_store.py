@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence
 
+from ai_truck_radio_app.config import save_json
 from ai_truck_radio_app.tracks import PlannedItem
 
 
@@ -94,6 +96,23 @@ class ShowPlanStore:
                 out.append(clean)
         return out[:4]
 
+    def _check_destination(self) -> None:
+        """An edited config may point at an unrelated file. Never replace it."""
+        try:
+            payload = json.loads(self.output_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except ValueError as exc:
+            raise OSError("Файл плана повреждён. Сохраните его копию и выберите другой путь.") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list) or not (
+            "created_ts" in payload and ("next_index" in payload or "music_plan" in payload)
+        ):
+            raise OSError("По указанному пути находится файл, который не является планом эфира.")
+
+    def clear(self) -> None:
+        self._check_destination()
+        self.output_path.unlink(missing_ok=True)
+
     def save(
         self,
         items: Sequence[PlannedItem],
@@ -125,10 +144,8 @@ class ShowPlanStore:
             for key, value in metadata.items():
                 if key not in payload:
                     payload[key] = value
-        self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.output_path.with_suffix(self.output_path.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(self.output_path)
+        self._check_destination()
+        save_json(self.output_path, payload)
         return self.output_path
 
     def load(self) -> RestoredShowPlan:
@@ -138,6 +155,12 @@ class ShowPlanStore:
             return RestoredShowPlan(reason="saved plan not found")
         except Exception as exc:
             return RestoredShowPlan(reason=f"invalid saved plan: {exc}")
+        try:
+            return self._restore(raw)
+        except (TypeError, ValueError, OverflowError):
+            return RestoredShowPlan(reason="invalid saved plan metadata")
+
+    def _restore(self, raw: Any) -> RestoredShowPlan:
         if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
             return RestoredShowPlan(reason="invalid saved plan structure")
         entries = raw["items"]
@@ -158,12 +181,15 @@ class ShowPlanStore:
             path = self._allowed_path(kind, entry.get("path"))
             if path is None:
                 return RestoredShowPlan(created_ts=created_ts, reason="saved plan references a missing or unsafe file")
+            duration = float(entry.get("duration_sec") or 0.0)
+            if not math.isfinite(duration):
+                return RestoredShowPlan(reason="invalid saved plan duration")
             item = PlannedItem(
                 kind=kind,
                 path=path,
                 title=str(entry.get("title") or "")[:1000],
                 text=str(entry.get("text") or "")[:20000],
-                duration_sec=max(0.0, float(entry.get("duration_sec") or 0.0)),
+                duration_sec=max(0.0, duration),
                 history_keys=self._history_keys(entry.get("history_keys")),
                 news_items=self._news_items(entry.get("news_items")),
             )

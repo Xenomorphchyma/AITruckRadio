@@ -13,6 +13,7 @@ if not exist ".venv_omnivoice\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv_omnivoice\Scripts\python.exe" -m pip install -U huggingface_hub hf_xet
-".venv_omnivoice\Scripts\huggingface-cli.exe" login
+".venv_omnivoice\Scripts\python.exe" -m huggingface_hub.cli.hf auth login
+set "RESULT=%ERRORLEVEL%"
 pause
+exit /b %RESULT%

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import html
-import json
 from typing import Any, Dict, List
 
 from ai_truck_radio_app.panel_v2 import render_panel_v2
@@ -31,6 +30,7 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
         "lm_by_date": "LM с учётом даты",
         "web_only": "Только интернет",
         "omnivoice": "OmniVoice",
+        "lmstudio_tts": "LM Studio TTS",
         "faster-whisper": "Whisper",
         "gigaam": "GigaAM",
         "fast": "Быстро",
@@ -56,16 +56,8 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
     def selected_attr(a: Any, b: Any) -> str:
         return " selected" if str(a) == str(b) else ""
 
-    def changed(key: str) -> bool:
-        if key not in default_config:
-            return False
-        try:
-            return json.dumps(cfg.get(key), ensure_ascii=False, sort_keys=True) != json.dumps(default_config.get(key), ensure_ascii=False, sort_keys=True)
-        except Exception:
-            return cfg.get(key) != default_config.get(key)
-
     def reset_button(key: str) -> str:
-        is_changed = changed(key)
+        is_changed = key in default_config and cfg.get(key) != default_config[key]
         hidden = "" if is_changed else " is-hidden"
         inactive = "" if is_changed else ' hidden disabled aria-hidden="true" tabindex="-1"'
         return (
@@ -75,12 +67,12 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
             '<i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i></button>'
         )
 
-    def label_for(key: str, label: str, tip: str = "") -> str:
+    def label_for(label: str, tip: str = "") -> str:
         help_html = f'<small class="setting-help">{esc(tip)}</small>' if tip else ""
         return f'<div class="setting-copy"><span class="setting-title">{esc(label)}</span>{help_html}</div>'
 
     def input_text(key: str, label: str, tip: str = "", placeholder: str = "") -> str:
-        return f'<div class="setting" data-setting-key="{esc(key)}">{label_for(key,label,tip)}<input aria-label="{esc(label)}" name="{esc(key)}" value="{esc(cfg.get(key, default_config.get(key, "")))}" placeholder="{esc(placeholder)}">{reset_button(key)}</div>'
+        return f'<div class="setting" data-setting-key="{esc(key)}">{label_for(label, tip)}<input aria-label="{esc(label)}" name="{esc(key)}" value="{esc(cfg.get(key, default_config.get(key, "")))}" placeholder="{esc(placeholder)}">{reset_button(key)}</div>'
 
     def input_num(key: str, label: str, tip: str = "", minv: str = "", maxv: str = "", step: str = "1") -> str:
         # type=number в русской Windows/Chrome не даёт нормально сохранять 0,24.
@@ -92,7 +84,7 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
             attrs.append(f'data-max="{esc(maxv)}"')
         if step != "":
             attrs.append(f'data-step="{esc(step)}"')
-        return f'<div class="setting" data-setting-key="{esc(key)}">{label_for(key,label,tip)}<input aria-label="{esc(label)}" name="{esc(key)}" type="text" {" ".join(attrs)} value="{esc(cfg.get(key, default_config.get(key, "")))}">{reset_button(key)}</div>'
+        return f'<div class="setting" data-setting-key="{esc(key)}">{label_for(label, tip)}<input aria-label="{esc(label)}" name="{esc(key)}" type="text" {" ".join(attrs)} value="{esc(cfg.get(key, default_config.get(key, "")))}">{reset_button(key)}</div>'
 
     def checkbox(key: str, label: str, tip: str = "") -> str:
         tip_line = f'<small>{esc(tip)}</small>' if tip else ""
@@ -106,36 +98,24 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
         )
 
     def select_box(key: str, label: str, options: List[str], tip: str = "") -> str:
+        current = str(cfg.get(key) or "")
+        if current and current not in options:
+            options = [*options, current]
         opts = "".join(f'<option value="{esc(o)}"{selected_attr(cfg.get(key), o)}>{esc(option_labels.get(str(o), str(o)))}</option>' for o in options)
-        return f'<div class="setting" data-setting-key="{esc(key)}">{label_for(key,label,tip)}<select aria-label="{esc(label)}" name="{esc(key)}">{opts}</select>{reset_button(key)}</div>'
-
-    checkbox_keys = [
-        "weather_enabled", "news_enabled", "news_agent_enabled", "news_agent_generate_before_radio", "news_agent_factcheck_enabled", "news_agent_structured_output", "news_agent_no_think", "two_hosts_enabled", "tts_speak_host_names", "fade_enabled", "speech_bed_enabled", "speech_takeover_enabled", "speech_takeover_only_if_prepared", "speech_takeover_crossfade_enabled",
-        "track_profiles_enabled", "track_profiles_web_lookup_enabled", "track_profiles_force_rebuild_existing", "track_profiles_wikipedia_enabled", "track_profiles_wikidata_enabled", "track_profiles_deezer_enabled", "track_profiles_itunes_enabled", "track_profiles_enrich_missing_web_only", "track_profiles_enrich_only_if_no_sources", "night_mode_enabled", "hotkey_enabled", "lm_enabled", "lm_append_no_think",
-        "intro_before_first_track", "startup_intro_blocking", "async_prepare_dj", "show_experimental_tts_backends", "omnivoice_persistent_worker", "omnivoice_prewarm_on_radio_start", "omnivoice_normalize_ru", "omnivoice_nonverbal_tags_enabled",
-        "speech_radio_processing_enabled", "speech_compressor_enabled", "speech_presence_eq_enabled", "speech_loudnorm_enabled", "speech_limiter_enabled", "jingle_enabled", "auto_generate_sweep_jingle",
-        "show_plan_enabled", "show_plan_block_until_ready", "show_plan_include_intro", "show_plan_rebuild_on_start", "show_plan_restore_on_start", "show_plan_continuous_extend", "show_plan_live_after_exhausted",
-        "show_plan_intro_long_opening", "show_plan_unique_greetings", "show_plan_fill_music_while_generating", "show_plan_auto_enable_after_generation", "exact_hour_time_announce_enabled", "listener_greetings_enabled", "tts_parse_validation_enabled", "radio_autostart",
-        "clean_generated_on_start", "clean_generated_on_restart", "station_id_enabled", "station_id_fallback_tts_enabled", "live_blocking_dj_when_due", "live_prepare_at_track_start_when_due", "startup_intro_reserve_first_track", "host_should_use_stress_marks", "host_duo_intro_in_mostly_solo", "strict_duo_intro_require_both", "avoid_road_cliche_prompt", "season_reality_guard_enabled", "host_creative_fact_mode", "host_strict_clock_guard", "live_expected_speech_time_enabled", "omnivoice_prewarm_on_radio_start", "reference_asr_enabled", "reference_asr_review_enabled", "reference_asr_keep_model_loaded", "lm_compact_host_prompt", "entertainment_enabled", "entertainment_in_live", "entertainment_in_planned", "horoscope_enabled", "horoscope_generate_before_radio", "riddles_enabled", "wrong_answer_game_enabled", "entertainment_generate_with_lm", "entertainment_agent_enabled", "entertainment_agent_factcheck_enabled", "entertainment_agent_no_think", "entertainment_agent_structured_output", "entertainment_status_in_panel", "guest_enabled", "guest_in_live", "guest_in_planned", "guest_generate_before_radio", "guest_allow_unverified_lm", "guest_voice_warning_in_panel",
-    ]
-    checkbox_keys = list(dict.fromkeys(checkbox_keys))
+        return f'<div class="setting" data-setting-key="{esc(key)}">{label_for(label, tip)}<select aria-label="{esc(label)}" name="{esc(key)}">{opts}</select>{reset_button(key)}</div>'
 
     styles = cfg.get("available_styles") or default_config["available_styles"]
-    if str(cfg.get("station_style")) not in styles:
-        styles = list(styles) + [str(cfg.get("station_style"))]
 
-    hosts_editor_json = json.dumps(cfg.get("hosts") or default_config.get("hosts") or [], ensure_ascii=False)
     guest_status = engine._guest_ref_status() if hasattr(engine, "_guest_ref_status") else {"audio_exists": False, "audio": "references/guest_ref.wav"}
     guest_voice_mode = str(cfg.get("guest_voice_mode", default_config.get("guest_voice_mode", "design")) or "design")
     guest_warning = "" if guest_voice_mode != "reference" or guest_status.get("audio_exists") else f"<div class='warn-box'>Reference-файл гостя не найден: {esc(guest_status.get('audio'))}. Переключи режим голоса гостя на design или добавь файл.</div>"
     hosts_settings = "".join([
-        '<div class="host-editor-note">Для каждого ведущего отдельно задаётся участие во вступлении, обычном эфире и относительная частота появления. Вес 1.0 — основной ведущий; 0.2 — появляется примерно в пять раз реже при одиночном составе.</div>',
-        f'<input type="hidden" name="hosts_json" id="hostsJson" value="{esc(hosts_editor_json)}">',
+        '<div class="host-editor-note">Вес влияет на случайный выбор ведущих. Во вступлении полным составом вес не учитывается. Чтобы ведущий не открывал эфир, снимите флажок «Вступление».</div>',
         '<div id="hostsEditor" class="hosts-editor"></div>',
         '<div class="actions-row"><button type="button" id="addHostBtn" class="button secondary"><i class="bi bi-plus-lg" aria-hidden="true"></i>Добавить ведущего</button><button type="button" id="resetHostsBtn" class="button secondary">Вернуть стандартных</button></div>',
         '<details class="voice-upload-card">'
         '<summary><span class="voice-upload-icon"><i class="bi bi-file-earmark-music" aria-hidden="true"></i></span><span><b>Reference-голос из файла</b><small>Загрузить пример речи и назначить его ведущему или гостю</small></span><i class="bi bi-chevron-down voice-upload-chevron" aria-hidden="true"></i></summary>'
-        '<div class="voice-upload-content"><p class="mini">Загрузи короткий чистый фрагмент речи. Панель сохранит аудио, при необходимости расшифрует текст и сразу привяжет голос.</p>'
+        '<div class="voice-upload-content"><p class="mini">Загрузите короткий чистый фрагмент речи. Если распознавание не удалось, выберите ручной ввод и повторите загрузку с точной расшифровкой.</p>'
         '<div class="voice-upload-grid">'
         '<label>Кому назначить<select id="referenceTargetType"><option value="host">Ведущему</option><option value="guest">Гостю</option></select></label>'
         '<label id="referenceHostWrap">Ведущий<select id="referenceHostIndex"></select></label>'
@@ -143,7 +123,7 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
         '<label>Движок распознавания<select id="referenceAsrBackend"><option value="faster-whisper" selected>Whisper — универсальный</option><option value="gigaam">GigaAM — для русской речи</option><option value="manual">Без распознавания — мой текст</option></select></label>'
         '<label id="referenceAsrLevelWrap">Уровень качества<select id="referenceAsrLevel"><option value="fast">Быстро</option><option value="balanced" selected>Баланс</option><option value="maximum">Максимальная точность</option></select><small class="field-hint" id="referenceAsrHint">Whisper large-v3-turbo: точнее small, но заметно быстрее полной large-v3.</small></label>'
         '<label class="wide">Точная фраза из аудио<textarea id="referenceManualText" placeholder="Необязательно для автоматических режимов. Если заполнить, ASR сверит текст с записью."></textarea></label>'
-        '</div><div class="actions-row"><button type="button" id="referenceUploadBtn" class="button secondary">Загрузить и назначить голос</button><span id="referenceUploadStatus" class="mini"></span></div></div></details>',
+        '</div><div class="actions-row"><button type="button" id="referenceUploadBtn" class="button secondary">Загрузить и назначить голос</button><span id="referenceUploadStatus" class="mini" role="status"></span></div></div></details>',
         input_num("host_intro_count", "Ведущих во вступлении", "Сколько включённых ведущих участвует в первом блоке.", "1", "8", "1"),
         input_num("host_regular_count_min", "Обычно ведущих в блоке", "Минимальное число ведущих после вступления.", "1", "8", "1"),
         input_num("host_regular_count_max", "Максимум ведущих в блоке", "Верхняя граница для редких расширенных разговоров.", "1", "8", "1"),
@@ -294,10 +274,10 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
     ])
 
     voice_settings = "".join([
-        select_box("tts_backend", "Движок озвучки", ["omnivoice", "piper", "sapi", "none"], "Основной сейчас OmniVoice; Piper/SAPI — запасные лёгкие режимы."),
+        select_box("tts_backend", "Движок озвучки", ["omnivoice", "piper", "sapi", "lmstudio_tts", "none"], "Основной сейчас OmniVoice; Piper/SAPI — запасные лёгкие режимы."),
         input_text("omnivoice_python", "Интерпретатор OmniVoice", "Обычно используется .venv_omnivoice\\Scripts\\python.exe в корне проекта."),
-        input_text("omnivoice_device", "Устройство OmniVoice", "cuda:0 для GPU, cpu если нужно без видеокарты."),
-        select_box("omnivoice_mode", "Режим OmniVoice", ["clone", "design", "auto"], "Клонирование использует references/maxim_ref.wav и irina_ref.wav."),
+        input_text("omnivoice_device", "Устройство OmniVoice", "По умолчанию auto. Для явного выбора укажите cuda:0 для видеокарты или cpu для процессора."),
+        select_box("omnivoice_mode", "Режим OmniVoice", ["clone", "design", "auto"], "Для клонирования укажите запись и расшифровку в карточке ведущего. Для создания голоса достаточно описания."),
         checkbox("omnivoice_persistent_worker", "Держать OmniVoice в фоне", "Модель грузится один раз и потом быстрее озвучивает реплики."),
         checkbox("omnivoice_prewarm_on_radio_start", "Заранее грузить OmniVoice при включении радио", "Worker стартует сразу после кнопки включения, до первой реплики, чтобы первая озвучка не ждала загрузку модели."),
         checkbox("omnivoice_normalize_ru", "Нормализация и ударения", "Перед озвучкой применяет prompts/pronunciation_ru.tsv и исправляет спорные слова."),
@@ -305,17 +285,12 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
         input_num("omnivoice_nonverbal_tags_chance", "Шанс OmniVoice эмоции", "Вероятность разрешить LM один non-verbal tag в конкретном речевом блоке.", "0", "1", "0.05"),
         checkbox("reference_asr_enabled", "Распознавать референс-аудио", "Если включено, панель пробует сама получить точный текст из загруженного референса."),
         select_box("reference_asr_backend", "Основной распознаватель", ["faster-whisper", "gigaam"], "Whisper универсальнее; GigaAM лучше ориентирован на короткую русскую речь."),
-        select_box("reference_asr_level", "Уровень распознавания", ["fast", "balanced", "maximum"], "Быстро — лёгкая модель; Баланс — основной режим; Максимум — самая точная модель или двойная проверка."),
-        input_text("reference_asr_model", "Модель распознавания", "По умолчанию faster-whisper-small: достаточно точна для короткого референса и не занимает VRAM."),
+        select_box("reference_asr_level", "Уровень распознавания", ["fast", "balanced", "maximum"], "При загрузке файла Whisper использует одну модель. В режиме «Быстро» это small, в «Балансе» large-v3-turbo, в «Максимуме» large-v3. GigaAM в «Максимуме» сверяет две расшифровки."),
         input_text("reference_asr_device", "Устройство распознавания", "cpu не отнимает видеопамять у OmniVoice; cuda можно выбрать вручную."),
         input_text("reference_asr_compute_type", "Точность вычислений", "int8 — экономный режим CPU. Для GPU обычно float16."),
         input_text("reference_asr_cache_dir", "Кэш моделей ASR", "Модели загружаются один раз в .hf_cache/asr, но после проверки выгружаются из памяти."),
-        input_text("reference_asr_language", "Язык распознавания", "ru для русской речи; пусто — автоопределение."),
+        input_text("reference_asr_language", "Язык распознавания", "Для русской речи укажите ru."),
         input_num("reference_asr_beam_size", "Точность поиска фразы", "5 обычно точнее для коротких референс-фраз, 1 быстрее.", "1", "10", "1"),
-        checkbox("reference_asr_review_enabled", "Усиленная проверка спорного текста", "Если быстрый результат расходится с ручным текстом или ручного текста нет, запускает более точную large-v3-turbo."),
-        input_text("reference_asr_review_model", "Модель усиленной проверки", "large-v3-turbo заметно точнее small, но запускается только по необходимости."),
-        input_text("reference_asr_review_device", "Устройство усиленной проверки", "cpu не конкурирует за VRAM с LM Studio и OmniVoice; cuda быстрее, но временно занимает видеопамять."),
-        input_text("reference_asr_review_compute_type", "Вычисления усиленной проверки", "int8 — экономный режим CPU; для CUDA подходит int8_float16."),
         checkbox("reference_asr_keep_model_loaded", "Не выгружать ASR после проверки", "Обычно выключено: модель освобождает память сразу после расшифровки."),
         input_num("max_host_text_chars", "Лимит текста ведущих", "Аварийный лимит после ответа LM. 4000 достаточно для длинного планового вступления без обрубания.", "600", "12000", "100"),
         input_num("speech_voice_volume", "Громкость голоса", "Если ведущие тише музыки — подними до 1.45–1.8.", "0.2", "3", "0.05"),
@@ -352,7 +327,7 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
         input_num("lm_temperature", "Творчество модели", "0.70–0.85 для живого, но не бредового эфира.", "0", "2", "0.01"),
         input_num("lm_max_tokens", "Лимит ответа, токенов", "Для reasoning-моделей и планового эфира лучше 900–1400.", "100", "4000", "50"),
         input_num("lm_timeout_sec", "Ожидание модели, сек", "Дайте больше времени reasoning-модели и плановой генерации.", "10", "600", "5"),
-        select_box("lm_reasoning_effort", "Рассуждение модели", ["auto", "none", "low", "medium", "high"], "Для Bonsai выбери «Выключено»: скрытое рассуждение иначе съедает лимит ответа до готовой реплики."),
+        select_box("lm_reasoning_effort", "Рассуждение модели", ["auto", "none", "low", "medium", "high"], "Если модель тратит весь лимит ответа на рассуждение, выберите «Выключено». Поддержка зависит от модели."),
         checkbox("lm_append_no_think", "Добавлять /no_think", "Выключи для умной предгенерации. Включай только если нужен быстрый live."),
         checkbox("lm_compact_host_prompt", "Компактный промпт для ведущих", "Сначала даёт слабой модели обязательные факты и схему, затем только ограниченный дополнительный контекст."),
         input_num("lm_host_prompt_max_chars", "Контекст ведущих, символов", "4800 обычно помещается в небольшую локальную модель без потери треков, времени, погоды и новости.", "2600", "12000", "100"),
@@ -366,9 +341,9 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
         input_text("music_dir", "Папка музыки", "Где лежат mp3/flac/ogg треки."),
         input_text("ffmpeg_path", "Путь к FFmpeg", "Путь к ffmpeg.exe или просто ffmpeg, если он в PATH."),
         input_num("bitrate_kbps", "Битрейт стрима", "Для локального MP3-стрима обычно хватает 128–192.", "64", "320", "16"),
-        checkbox("radio_autostart", "Автозапуск радио при запуске run_radio.bat", "Ты просил запуск из панели, поэтому по умолчанию выключено."),
-        checkbox("clean_generated_on_start", "Чистить генерации при запуске радио", "Удаляет cache/spoken, cache/tmp, cache/show_plans, но не трогает музыку/референсы/профили."),
-        checkbox("clean_generated_on_restart", "Чистить генерации при перезапуске", "То же самое для кнопки 'Перезапустить и очистить'."),
+        checkbox("radio_autostart", "Автозапуск радио при запуске run_radio.bat", "По умолчанию эфир запускается вручную из панели."),
+        checkbox("clean_generated_on_start", "Очищать кэш речи при запуске", "Если нет готового плана, радио удалит старые реплики и временные файлы озвучки."),
+        checkbox("clean_generated_on_restart", "Очищать кэш речи при перезапуске", "Если есть готовый план, радио пропустит очистку и сохранит его озвучку."),
         checkbox("hotkey_enabled", "Глобальный хоткей Ctrl+Alt+N", "Следующий трек, если Windows разрешила зарегистрировать хоткей."),
     ])
 
@@ -388,5 +363,4 @@ def render_panel(engine: Any, cfg: Dict[str, Any], snap: Dict[str, Any], default
             "lm": lm_settings,
             "system": system_settings,
         },
-        checkbox_keys=checkbox_keys,
     )

@@ -1,6 +1,7 @@
 import copy
 import http.client
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,8 @@ from ai_truck_radio_app.config import DEFAULT_CONFIG
 from ai_truck_radio_app.engine import RadioEngine
 from ai_truck_radio_app.server import make_handler
 from ai_truck_radio_app.tracks import PlannedItem
+from ai_truck_radio_app.voice_service import VoiceService
+from ai_truck_radio_app.tts import TTS
 
 
 class _PlanTTS:
@@ -148,7 +151,10 @@ class ShowPlanRuntimeTests(unittest.TestCase):
     def test_tts_status_distinguishes_uninitialized_persistent_worker(self):
         engine = RadioEngine.__new__(RadioEngine)
         engine.cfg = {"tts_backend": "omnivoice", "omnivoice_persistent_worker": True}
-        engine.tts = type("TTS", (), {"omnivoice_worker": None})()
+        engine.tts = TTS.__new__(TTS)
+        engine.tts.cfg = {**engine.cfg, "omnivoice_python": sys.executable}
+        engine.tts.omnivoice_worker = None
+        engine.voice_service = VoiceService(engine.tts)
         self.assertEqual(
             {"tts_backend": "omnivoice", "tts_ready": False, "tts_status": "not_initialized"},
             engine._tts_runtime_status(),
@@ -165,20 +171,22 @@ class ShowPlanRuntimeTests(unittest.TestCase):
                 "tts_error": "Не найдена модель Piper",
             },
         })()
+        engine.voice_service = VoiceService(engine.tts)
         self.assertEqual("missing_model", engine._tts_runtime_status()["tts_status"])
         self.assertFalse(engine._tts_runtime_status()["tts_ready"])
 
     def test_omnivoice_service_can_start_and_stop_without_radio(self):
         engine = RadioEngine.__new__(RadioEngine)
         engine.cfg = {"tts_backend": "omnivoice", "omnivoice_persistent_worker": True, "hosts": []}
-        engine.tts_service_lock = threading.RLock()
-        engine.tts_service_thread = None
-        engine.tts_service_cancel_event = threading.Event()
-        engine.tts_service_status = "not_initialized"
-        engine.tts_service_error = ""
+        engine.config_lock = threading.RLock()
 
         class FakeTTS:
+            cfg = engine.cfg
             omnivoice_worker = None
+
+            def runtime_status(self):
+                ready = self.omnivoice_worker is not None
+                return {"tts_backend": "omnivoice", "tts_ready": ready, "tts_status": "ready" if ready else "not_initialized"}
 
             def start_omnivoice_worker(self, _hosts):
                 proc = type("Proc", (), {"poll": lambda _self: None})()
@@ -191,9 +199,10 @@ class ShowPlanRuntimeTests(unittest.TestCase):
                 return existed
 
         engine.tts = FakeTTS()
+        engine.voice_service = VoiceService(engine.tts)
         started, _message = engine.start_omnivoice_service_async()
         self.assertTrue(started)
-        engine.tts_service_thread.join(timeout=1)
+        engine.voice_service.thread.join(timeout=1)
         self.assertTrue(engine._tts_runtime_status()["tts_ready"])
         stopped, _message = engine.stop_omnivoice_service()
         self.assertTrue(stopped)
@@ -203,16 +212,16 @@ class ShowPlanRuntimeTests(unittest.TestCase):
         """A stop pressed during model loading must not publish a late worker."""
         engine = RadioEngine.__new__(RadioEngine)
         engine.cfg = {"tts_backend": "omnivoice", "omnivoice_persistent_worker": True, "hosts": []}
-        engine.tts_service_lock = threading.RLock()
-        engine.tts_service_thread = None
-        engine.tts_service_cancel_event = threading.Event()
-        engine.tts_service_status = "not_initialized"
-        engine.tts_service_error = ""
+        engine.config_lock = threading.RLock()
         entered = threading.Event()
         release = threading.Event()
 
         class SlowTTS:
+            cfg = engine.cfg
             omnivoice_worker = None
+
+            def runtime_status(self):
+                return {"tts_backend": "omnivoice", "tts_ready": False, "tts_status": "not_initialized"}
 
             def start_omnivoice_worker(self, _hosts):
                 entered.set()
@@ -225,6 +234,7 @@ class ShowPlanRuntimeTests(unittest.TestCase):
                 return True
 
         engine.tts = SlowTTS()
+        engine.voice_service = VoiceService(engine.tts)
         started, _message = engine.start_omnivoice_service_async()
         self.assertTrue(started)
         self.assertTrue(entered.wait(timeout=1))
@@ -232,12 +242,12 @@ class ShowPlanRuntimeTests(unittest.TestCase):
         stopped, _message = engine.stop_omnivoice_service()
         self.assertTrue(stopped)
         release.set()
-        assert engine.tts_service_thread is not None
-        engine.tts_service_thread.join(timeout=2)
+        assert engine.voice_service.thread is not None
+        engine.voice_service.thread.join(timeout=2)
 
-        self.assertFalse(engine.tts_service_thread.is_alive())
+        self.assertFalse(engine.voice_service.thread.is_alive())
         self.assertIsNone(engine.tts.omnivoice_worker)
-        self.assertEqual("stopped", engine.tts_service_status)
+        self.assertEqual("stopped", engine.voice_service.state)
 
     def test_background_plan_generation_does_not_replace_now_playing(self):
         engine = RadioEngine.__new__(RadioEngine)

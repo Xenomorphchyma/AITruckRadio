@@ -159,7 +159,7 @@
               <ul class="readiness-list">
                 <li><i class="bi bi-check-circle-fill" aria-hidden="true"></i><span>Музыка</span><b id="readyMusic">проверка</b></li>
                 <li><i class="bi bi-check-circle-fill" aria-hidden="true"></i><span>FFmpeg</span><b id="readyFfmpeg">проверка</b></li>
-                <li><i class="bi bi-check-circle-fill" aria-hidden="true"></i><span>OmniVoice</span><b id="readyVoice">настроен</b></li>
+                <li><i class="bi bi-check-circle-fill" aria-hidden="true"></i><span>Голос</span><b id="readyVoice">проверка</b></li>
                 <li><i class="bi bi-check-circle-fill" aria-hidden="true"></i><span>План</span><b id="readyPlan">не готов</b></li>
               </ul>
               <p class="readiness-error" id="readinessError" hidden></p>
@@ -221,7 +221,14 @@
           <div class="system-tab-panel active" data-system-panel="general"><div class="settings-source" data-settings-source="system"></div></div>
           <div class="system-tab-panel" data-system-panel="lm" hidden><div class="model-health" id="modelHealth">Модели ещё не проверены.</div><div class="settings-source" data-settings-source="lm"></div></div>
           <div class="system-tab-panel maintenance-panel" data-system-panel="maintenance" hidden>
-            <section class="maintenance-row"><div><h2>Кэш генераций</h2><p>Удаляет только временную речь и планы. Музыка и reference-голоса сохраняются.</p></div><button class="button secondary danger-subtle" id="clearGeneratedBtn" type="button">Очистить кэш</button></section>
+            <section class="maintenance-row">
+              <div>
+                <h2>Кэш речи</h2>
+                <p>После остановки эфира можно удалить старые реплики и временные файлы озвучки. Если есть готовый план, радио пропустит очистку.</p>
+                <p id="generatedCleanupStatus" role="status" hidden></p>
+              </div>
+              <button class="button secondary danger-subtle" id="clearGeneratedBtn" type="button">Очистить кэш</button>
+            </section>
             <section class="maintenance-row"><div><h2>Перезапуск эфира</h2><p>Останавливает текущий поток и запускает его заново с актуальными настройками.</p></div><button class="button secondary" id="restartSystemBtn" type="button">Перезапустить</button></section>
           </div>
           <div class="form-actions"><button class="button primary" type="submit">Сохранить систему</button></div>

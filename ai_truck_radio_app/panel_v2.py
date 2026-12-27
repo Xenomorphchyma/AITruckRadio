@@ -61,7 +61,6 @@ def render_panel_v2(
     app_name: str,
     app_version: str,
     settings: Dict[str, str],
-    checkbox_keys: list[str],
 ) -> str:
     bootstrap = {
         "app": {"name": app_name, "version": app_version},
@@ -69,7 +68,6 @@ def render_panel_v2(
         "defaults": default_config,
         "status": snap,
         "settingsHtml": settings,
-        "checkboxKeys": checkbox_keys,
     }
     page = _text("panel.html")
     replacements = {

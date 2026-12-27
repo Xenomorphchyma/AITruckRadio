@@ -18,7 +18,7 @@ from ai_truck_radio_app.tts import TTS  # noqa: E402
 def main() -> int:
     ap = argparse.ArgumentParser(description="Render one test TTS phrase using AI Truck Radio config")
     ap.add_argument("--text", default="Максим: Проверка голоса радиоведущего. Если ты это слышишь, синтез речи работает.")
-    ap.add_argument("--backend", default="", help="override tts_backend: qwen3_tts, silero, piper, sapi")
+    ap.add_argument("--backend", default="", help="override tts_backend: omnivoice, piper, sapi, lmstudio_tts")
     ap.add_argument("--out", default="cache/test_tts_output.mp3")
     ap.add_argument("--config", type=Path, default=CONFIG_PATH, help="config to read without modifying it")
     ap.add_argument("--allow-fallback", action="store_true", help="also exercise the configured fallback chain")
