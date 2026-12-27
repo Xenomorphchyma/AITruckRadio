@@ -7,7 +7,6 @@ import os
 import queue
 import random
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ai_truck_radio_app.voice_service import VoiceService
 from ai_truck_radio_app.config import (
     APP_VERSION,
     BASE_DIR,
@@ -55,6 +55,7 @@ from ai_truck_radio_app.entertainment_history import (
     mark_used,
     release_scheduled as release_entertainment_scheduled,
 )
+from ai_truck_radio_app.generated_files import clean_speech_cache
 from ai_truck_radio_app.lmstudio import LMStudioClient
 from ai_truck_radio_app.news_agent import NewsAgent
 from ai_truck_radio_app.news_history import transition_item as transition_news_item
@@ -90,7 +91,8 @@ def clamp(value: float, lo: float, hi: float) -> float:
 
 
 class RadioEngine:
-    def __init__(self, cfg: Dict[str, Any]):
+    def __init__(self, cfg: Dict[str, Any], *, config_path: Path | None = None):
+        self.config_path = config_path or CONFIG_PATH
         self.cfg = cfg
         self.music_dir = rel_path(cfg, "music_dir")
         self.cache_dir = rel_path(cfg, "cache_dir")
@@ -109,15 +111,7 @@ class RadioEngine:
         self.entertainment_agent = EntertainmentAgent(cfg, self.lm)
         self.news_agent = NewsAgent(cfg, self.lm)
         self.tts = TTS(cfg)
-        self.tts_service_lock = threading.RLock()
-        self.tts_service_thread: Optional[threading.Thread] = None
-        # A panel stop can race with the worker's slow model load.  Keep a
-        # cancellation signal separate from the worker object itself: during
-        # startup ``omnivoice_worker`` is still ``None``, so stopping only the
-        # current worker cannot prevent a late worker from appearing.
-        self.tts_service_cancel_event = threading.Event()
-        self.tts_service_status = "not_initialized"
-        self.tts_service_error = ""
+        self.voice_service = VoiceService(self.tts)
         self.weather = WeatherClient(cfg)
         self.track_profiles = load_track_profiles(cfg) if cfg.get("track_profiles_enabled", True) else {}
 
@@ -155,6 +149,8 @@ class RadioEngine:
         self.show_plan_status = "плановый режим выключен"
         self.next_show_plan: List[PlannedItem] = []
         self._building_plan_audio_paths: List[Path] = []
+        self._plan_draft: List[PlannedItem] = []
+        self._plan_rerenders = 0
         self._streaming_audio_paths: List[Path] = []
         self.plan_prepare_thread: Optional[threading.Thread] = None
         self.plan_lock = threading.RLock()
@@ -164,6 +160,7 @@ class RadioEngine:
         self._plan_cancel_requested_generation: Optional[int] = None
         self._prepare_generation = 0
         self._startup_in_progress = False
+        self.generated_cleanup: Dict[str, Any] = {"status": "idle", "files": 0, "dirs": 0, "reason": ""}
         self.track_profile_thread: Optional[threading.Thread] = None
         self.track_profile_process: Optional[subprocess.Popen[str]] = None
         self.track_profile_cancel_event = threading.Event()
@@ -208,7 +205,7 @@ class RadioEngine:
             music_root=self.music_dir,
             cache_root=self.cache_dir,
             max_items=int(self.cfg.get("show_plan_restore_max_items", 1000) or 1000),
-            max_age_hours=float(self.cfg.get("show_plan_restore_max_age_hours", 168) or 168),
+            max_age_hours=float(self.cfg.get("show_plan_restore_max_age_hours", 168)),
         )
         self._restore_saved_show_plan()
         self._sync_tts_cache_protection()
@@ -226,18 +223,18 @@ class RadioEngine:
             if self._startup_in_progress or (self.startup_thread and self.startup_thread.is_alive()) or (self.broadcast_thread and self.broadcast_thread.is_alive()):
                 return False
             self._startup_in_progress = True
+            self.generated_cleanup = {"status": "pending", "files": 0, "dirs": 0, "reason": ""}
             self._run_generation += 1
             run_generation = self._run_generation
             self.startup_cancel_event.clear()
-        with self.state_lock:
-            self.now_playing = "Эфир запускается"
-            self.current_kind = "startup"
-            self.current_started_ts = time.time()
+            self._set_startup_stage("Эфир запускается")
 
         def worker() -> None:
             try:
                 self._start_impl(clean_generated=clean_generated, run_generation=run_generation)
             except Exception as e:
+                if self.startup_cancel_event.is_set():
+                    return
                 self.set_error(f"Не удалось запустить радио: {e}")
                 with self.state_lock:
                     self.now_playing = "Ошибка запуска радио"
@@ -245,8 +242,7 @@ class RadioEngine:
                 log(f"Фоновый запуск радио завершился ошибкой: {e}")
             finally:
                 with self.lifecycle_lock:
-                    if self._run_generation == run_generation:
-                        self._startup_in_progress = False
+                    self._startup_in_progress = False
 
         thread = threading.Thread(target=worker, name="RadioStartup", daemon=True)
         with self.lifecycle_lock:
@@ -261,49 +257,41 @@ class RadioEngine:
             self.current_kind = "startup"
             self.current_started_ts = time.time()
 
-    def cleanup_generated_radio_files(self) -> Dict[str, int]:
-        """Delete generated speech/planned-show leftovers, but keep user assets and track profiles."""
-        # Never remove files currently being streamed or written by a plan job.
-        # Server-side callers normally stop first; this guard makes direct use
-        # from integrations safe as well.
+    def cleanup_generated_radio_files(self) -> Dict[str, Any]:
+        """Manual cleanup cannot run concurrently with any radio startup."""
+        return self._clean_generated_files()
+
+    def _clean_generated_files(self, startup_generation: Optional[int] = None) -> Dict[str, Any]:
+        # Keep the locks until the last unlink. Only the current startup may
+        # pass its own guard. The API cannot supply a generation number.
         with self.lifecycle_lock, self.plan_lock:
-            startup_active = bool(
-                self._startup_in_progress
-                or (self.startup_thread and self.startup_thread.is_alive())
-            )
-            if (
-                startup_active
-                or (self.broadcast_thread and self.broadcast_thread.is_alive())
-                or (self.plan_prepare_thread and self.plan_prepare_thread.is_alive())
-            ):
-                log("Очистка сгенерированных файлов пропущена: эфир, запуск или подготовка плана ещё работают")
-                return {"files": 0, "dirs": 0}
-        targets = [
-            self.cache_dir / "spoken",
-            self.cache_dir / "tmp",
-            self.cache_dir / "show_plans",
-        ]
-        removed_files = 0
-        removed_dirs = 0
-        for root in targets:
-            try:
-                if not root.exists():
-                    root.mkdir(parents=True, exist_ok=True)
-                    continue
-                for item in root.iterdir():
-                    try:
-                        if item.is_dir():
-                            shutil.rmtree(item, ignore_errors=True)
-                            removed_dirs += 1
-                        else:
-                            item.unlink(missing_ok=True)
-                            removed_files += 1
-                    except Exception as e:
-                        log(f"Не удалось удалить {item}: {e}")
-                root.mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                log(f"Не удалось очистить {root}: {e}")
-        return {"files": removed_files, "dirs": removed_dirs}
+            empty = {"files": 0, "dirs": 0}
+            if startup_generation is None:
+                if self._startup_in_progress or (self.startup_thread and self.startup_thread.is_alive()):
+                    return empty
+            elif startup_generation != self._run_generation or self.startup_cancel_event.is_set():
+                return empty
+
+            busy = any(thread and thread.is_alive() for thread in (
+                self.broadcast_thread, self.plan_prepare_thread, self.prepare_thread,
+            ))
+            if busy or self._plan_rerenders:
+                reason = "Дождитесь остановки эфира и подготовки озвучки."
+            elif self.show_plan or self.next_show_plan or self.show_plan_store.load().items:
+                reason = "Сохранён план эфира. Перед очисткой удалите его в разделе «План»."
+            else:
+                reason = ""
+            if reason:
+                self.generated_cleanup = {"status": "skipped", **empty, "reason": reason}
+                return {**empty, "skipped": True, "reason": reason}
+
+            stats = clean_speech_cache(self.cache_dir)
+            failed = bool(stats.get("errors"))
+            self.generated_cleanup = {
+                "status": "error" if failed else "completed", **stats,
+                "reason": "Не все файлы удалось удалить." if failed else "",
+            }
+            return stats
 
     def _sync_tts_cache_protection(self) -> None:
         """Bind a fresh runtime snapshot to each replacement TTS instance."""
@@ -373,17 +361,7 @@ class RadioEngine:
             return None
 
     def _reset_runtime_state_for_new_air(self) -> None:
-        # Важно: если пользователь уже нажал "Сгенерировать план", старт радио
-        # не должен выбрасывать этот план. Раньше именно это ломало плановый режим:
-        # панель готовила речь/музыку, а кнопка "Включить радио" начинала всё с нуля.
-        with self.plan_lock:
-            keep_ready_plan = bool(self.cfg.get("show_plan_enabled", False) and self.show_plan)
-            kept_plan = list(self.show_plan) if keep_ready_plan else []
-            kept_index = self.show_plan_index if keep_ready_plan else 0
-            kept_next = list(self.next_show_plan) if keep_ready_plan else []
-            kept_status = self.show_plan_status
-        if not keep_ready_plan and (self.show_plan or self.next_show_plan):
-            self.clear_show_plan(reason="план сброшен перед новым live-эфиром")
+        # Live playback must not destroy an edited or restored plan.
         with self.state_lock:
             self.now_playing = "Эфир готовится"
             self.current_kind = "startup"
@@ -391,35 +369,32 @@ class RadioEngine:
             self.last_error = ""
             self.skip_requested_by = ""
         with self.prepare_lock:
-            stale_prepared = self.prepared_dj
-            self.prepared_dj = None
+            stale = [self.prepared_dj, self.pending_live_segment]
+            self.prepared_dj = self.pending_live_segment = None
+            self.pending_music_speech_transition = None
             self.prepared_status = "нет заранее готовой вставки"
-        if stale_prepared:
-            self._release_content_reservations(
-                history_keys=stale_prepared.history_keys,
-                news_items=stale_prepared.news_items,
-                mode="new_air_reset",
-            )
+        for segment in stale:
+            if segment:
+                self._release_content_reservations(
+                    history_keys=segment.history_keys, news_items=segment.news_items,
+                    mode="new_air_reset",
+                )
         with self.track_lock:
             self.track_queue = []
             self.previous_track = None
             self.reserved_next_track = None
         self.last_station_id_track_index = -9999
         self.played_since_dj = 0
+        self.speech_blocks_played = 0
+        self.tracks_played = 0
+        self.last_greeting_track_index = -9999
+        self.last_hour_announcement_hour = -1
         self.next_dj_after = self._random_dj_gap()
         self.intro_played_or_skipped = False
         with self.plan_lock:
-            if keep_ready_plan:
-                self.show_plan = kept_plan
-                self.show_plan_index = min(max(0, kept_index), len(kept_plan))
-                self.show_plan_active_index = -1
-                self.next_show_plan = kept_next
-                self.show_plan_status = kept_status or f"готовый план ждёт запуска: {len(kept_plan)} элементов"
-            else:
-                self.show_plan = []
-                self.show_plan_index = 0
-                self.show_plan_active_index = -1
-                self.next_show_plan = []
+            self.show_plan_active_index = -1
+            self.show_plan_index = min(max(0, self.show_plan_index), len(self.show_plan))
+            if not self.show_plan:
                 self.show_plan_status = "плановый режим выключен" if not self.cfg.get("show_plan_enabled", False) else "план будет собран при запуске"
 
     def start(self, clean_generated: Optional[bool] = None) -> None:
@@ -427,6 +402,7 @@ class RadioEngine:
             if self._startup_in_progress or (self.startup_thread and self.startup_thread.is_alive()) or (self.broadcast_thread and self.broadcast_thread.is_alive()):
                 return
             self._startup_in_progress = True
+            self.generated_cleanup = {"status": "pending", "files": 0, "dirs": 0, "reason": ""}
             self._run_generation += 1
             run_generation = self._run_generation
             self.startup_cancel_event.clear()
@@ -434,28 +410,19 @@ class RadioEngine:
             self._start_impl(clean_generated=clean_generated, run_generation=run_generation)
         finally:
             with self.lifecycle_lock:
-                if self._run_generation == run_generation:
-                    self._startup_in_progress = False
+                self._startup_in_progress = False
 
     def _start_impl(self, clean_generated: Optional[bool], run_generation: int) -> None:
         if clean_generated is None:
             clean_generated = bool(self.cfg.get("clean_generated_on_start", True))
-        # Старт/стоп радио закрывает TTS worker. Persistent OmniVoice живёт только внутри
-        # одного запущенного эфира и не должен перезапускаться между речевыми блоками.
-        try:
-            self.tts.close()
-        except Exception:
-            pass
-        self.tts = TTS(self.cfg)
+        # Keep an already warmed model. Changes to process settings replace it in update_config.
         self._sync_tts_cache_protection()
-        if clean_generated and self.cfg.get("show_plan_enabled", False) and self.show_plan:
-            # Готовый план уже содержит mp3-речь в cache/spoken и json в cache/show_plans.
-            # Нельзя чистить их при обычной кнопке "Включить радио".
-            clean_generated = False
-            log("Готовый план уже есть — не очищаю cache/spoken и cache/show_plans перед стартом")
         if clean_generated:
-            stats = self.cleanup_generated_radio_files()
-            log(f"Старые сгенерированные файлы очищены: {stats['files']} файлов, {stats['dirs']} папок")
+            self._clean_generated_files(startup_generation=run_generation)
+        else:
+            self.generated_cleanup = {"status": "disabled", "files": 0, "dirs": 0, "reason": ""}
+        if self.startup_cancel_event.is_set() or self._run_generation != run_generation:
+            return
         self.lm = LMStudioClient(self.cfg)
         self.entertainment_agent = EntertainmentAgent(self.cfg, self.lm)
         self.news_agent = NewsAgent(self.cfg, self.lm)
@@ -470,9 +437,12 @@ class RadioEngine:
         if ready_preplanned_show:
             log("Готовый план уже озвучен — пропускаю повторный прогрев OmniVoice и подготовку контента перед стартом")
         else:
-            self._set_startup_stage("Запускаю синтезатор речи")
+            with self.lifecycle_lock:
+                if self.startup_cancel_event.is_set() or self._run_generation != run_generation:
+                    return
+                self._set_startup_stage("Запускаю синтезатор речи")
             try:
-                self.tts.prewarm_omnivoice_worker(self.cfg.get("hosts") or [])
+                self.voice_service.prewarm(self.startup_cancel_event)
             except Exception as e:
                 log(f"OmniVoice prewarm пропущен: {e}")
         if self.startup_cancel_event.is_set() or self._run_generation != run_generation:
@@ -502,34 +472,46 @@ class RadioEngine:
         if self.startup_cancel_event.is_set() or self._run_generation != run_generation:
             log("Запуск радио отменён во время подготовки новостей")
             return
-        self._set_startup_stage("Запускаю аудиопоток")
-        self.stop_event.clear()
-        self.skip_event.clear()
-        self._reset_runtime_state_for_new_air()
         with self.lifecycle_lock:
             if self.startup_cancel_event.is_set() or self._run_generation != run_generation or (self.broadcast_thread and self.broadcast_thread.is_alive()):
                 return
+            self._set_startup_stage("Запускаю аудиопоток")
+            self._reset_runtime_state_for_new_air()
+            if self.startup_cancel_event.is_set():
+                return
+            self.stop_event.clear()
+            self.skip_event.clear()
             self.broadcast_thread = threading.Thread(target=self._broadcast_loop, name="RadioBroadcast", daemon=True)
             self.broadcast_thread.start()
 
     def stop(self) -> None:
+        # Signal a startup even while its file cleanup holds lifecycle_lock.
+        # Its own finally clears the guard once all preparation has unwound.
+        self.startup_cancel_event.set()
         with self.lifecycle_lock:
             self._run_generation += 1
+            self.startup_cancel_event.set()
+            self.stop_event.set()
+            self.skip_event.set()
+            if self.generated_cleanup["status"] == "pending":
+                self.generated_cleanup = {"status": "skipped", "files": 0, "dirs": 0, "reason": "Запуск отменён."}
+        with self.plan_lock:
             self._plan_generation += 1
+        with self.prepare_lock:
             self._prepare_generation += 1
-            self._startup_in_progress = False
-        self.startup_cancel_event.set()
+            prepared = self.prepared_dj
+            self.prepared_dj = None
+        if prepared:
+            self._release_content_reservations(history_keys=prepared.history_keys, news_items=prepared.news_items, mode="live_stopped")
         self.cancel_track_profiles_build()
-        self.stop_event.set()
-        self.skip_event.set()
         runner = getattr(self, "audio_runner", None)
         if runner is not None:
             runner.interrupt()
         self._broadcast(None)
         try:
-            self.tts.close()
-        except Exception:
-            pass
+            self.voice_service.stop()
+        except Exception as exc:
+            log(f"Ошибка остановки озвучки: {exc}")
         with self.state_lock:
             self.now_playing = "Радио остановлено"
             self.current_kind = "stopped"
@@ -650,24 +632,28 @@ class RadioEngine:
 
     def _select_hosts_for_insert(self, intro_allowed: bool = False) -> Tuple[List[Dict[str, Any]], bool]:
         """Choose hosts by block type and per-host participation weight."""
-        all_hosts = [h for h in (self.cfg.get("hosts") or []) if isinstance(h, dict) and str(h.get("name", "")).strip()]
-        hosts = [h for h in all_hosts if h.get("enabled", True) is not False]
-        if not hosts:
-            hosts = all_hosts[:]
-        if not hosts:
+        pool_key = "intro_enabled" if intro_allowed else "regular_enabled"
+        pool = [
+            h for h in self.cfg.get("hosts") or []
+            if isinstance(h, dict) and str(h.get("name", "")).strip()
+            and h.get("enabled", True) and h.get(pool_key, True)
+        ]
+        if not pool:
             return [], False
 
-        pool_key = "intro_enabled" if intro_allowed else "regular_enabled"
-        pool = [h for h in hosts if h.get(pool_key, True) is not False] or hosts
-
         if intro_allowed:
-            count = int(self.cfg.get("host_intro_count", 2) or 2)
+            count = int(self.cfg.get("host_intro_count", 2))
         else:
             min_count = max(1, int(self.cfg.get("host_regular_count_min", 1) or 1))
             max_count = max(min_count, int(self.cfg.get("host_regular_count_max", 2) or 2))
-            multi_chance = clamp(float(self.cfg.get("host_regular_multi_chance", 0.18) or 0.18), 0.0, 1.0)
+            multi_chance = clamp(float(self.cfg.get("host_regular_multi_chance", 0.18)), 0.0, 1.0)
             count = random.randint(min_count + 1, max_count) if max_count > min_count and random.random() < multi_chance else min_count
-        count = max(1, min(len(pool), count))
+        count = max(0, min(len(pool), count))
+        if not self.cfg.get("two_hosts_enabled", True):
+            count = min(count, 1)
+        # A full-cast opening is explicit, not a weighted lottery.
+        if intro_allowed and count == len(pool):
+            return pool, count >= 2
 
         remaining = list(pool)
         chosen: List[Dict[str, Any]] = []
@@ -675,9 +661,11 @@ class RadioEngine:
             weights = []
             for host in remaining:
                 try:
-                    weights.append(max(0.01, float(host.get("air_weight", 1.0) or 1.0)))
+                    weights.append(max(0.0, float(host.get("air_weight", 1.0))))
                 except Exception:
                     weights.append(1.0)
+            if not any(weights):
+                break
             selected = random.choices(remaining, weights=weights, k=1)[0]
             chosen.append(selected)
             remaining.remove(selected)
@@ -1174,17 +1162,17 @@ class RadioEngine:
                 'riddle_correct_answer': ans,
                 'riddle_explanation': expl,
             })
-        if (current_block - self.last_entertainment_block) < max(0, int(self.cfg.get('entertainment_min_blocks_between', 1) or 1)):
+        if (current_block - self.last_entertainment_block) < max(0, int(self.cfg.get('entertainment_min_blocks_between', 1))):
             return {}
-        if random.random() > float(self.cfg.get('entertainment_chance', 0.55) or 0.55):
+        if random.random() >= float(self.cfg.get('entertainment_chance', 0.55)):
             return {}
         pack = self.prepare_entertainment_pack('block')
         history_date = time.strftime("%Y-%m-%d")
         history_mode = "planned" if planned else "live_pending"
         # Гость в эфире: короткая история/звонок. Может вклиниваться реже остальных рубрик.
         guest_allowed = bool(self.cfg.get('guest_enabled', False)) and ((planned and self.cfg.get('guest_in_planned', True)) or ((not planned) and self.cfg.get('guest_in_live', True)))
-        if guest_allowed and (current_block - self.last_guest_block) >= int(self.cfg.get('guest_min_blocks_between', 6) or 6):
-            if random.random() < float(self.cfg.get('guest_chance', 0.14) or 0.14):
+        if guest_allowed and (current_block - self.last_guest_block) >= int(self.cfg.get('guest_min_blocks_between', 6)):
+            if random.random() < float(self.cfg.get('guest_chance', 0.14)):
                 guests = filter_unused(self.cfg, "guest_story", pack.get('guest_stories') or [])
                 if guests:
                     g = random.choice(guests)
@@ -1202,8 +1190,8 @@ class RadioEngine:
                         'entertainment_history_keys': [history_key],
                     })
         # Игра “ответь неправильно” может вклиниться между гороскопами/загадками.
-        if self.cfg.get('wrong_answer_game_enabled', True) and (current_block - self.last_wrong_game_block) >= int(self.cfg.get('wrong_answer_game_min_blocks_between', 4) or 4):
-            if random.random() < float(self.cfg.get('wrong_answer_game_chance', 0.18) or 0.18):
+        if self.cfg.get('wrong_answer_game_enabled', True) and (current_block - self.last_wrong_game_block) >= int(self.cfg.get('wrong_answer_game_min_blocks_between', 4)):
+            if random.random() < float(self.cfg.get('wrong_answer_game_chance', 0.18)):
                 games = filter_unused(self.cfg, "wrong_game", pack.get('wrong_games') or [])
                 if games:
                     g = random.choice(games)
@@ -1223,7 +1211,7 @@ class RadioEngine:
                     })
         # Чередование: 2–3 гороскопа, затем загадка.
         if self.cfg.get('riddles_enabled', True) and self.horoscope_blocks_since_riddle >= self.horoscope_blocks_before_riddle_target:
-            if (current_block - self.last_riddle_block) >= int(self.cfg.get('riddle_min_blocks_between', 3) or 3):
+            if (current_block - self.last_riddle_block) >= int(self.cfg.get('riddle_min_blocks_between', 3)):
                 riddles = filter_unused(self.cfg, "riddle", pack.get('riddles') or [])
                 if riddles:
                     r = random.choice(riddles)
@@ -1391,15 +1379,19 @@ class RadioEngine:
                 time_offset_sec = 0.0
         elif intro_allowed:
             try:
-                time_offset_sec = float(self.cfg.get("startup_intro_time_lead_sec", 60) or 60)
+                time_offset_sec = float(self.cfg.get("startup_intro_time_lead_sec", 60))
             except Exception:
                 time_offset_sec = 60.0
-        if self.cfg.get("time_context_enabled", True):
+        include_time = self.cfg.get("time_context_enabled", True) and (
+            bool(overrides["time_text"]) if overrides and "time_text" in overrides
+            else random.random() < float(self.cfg.get("time_context_chance", 1.0))
+        )
+        if include_time:
             # Время всегда берём с компьютера, но для заранее подготовленной речи
             # передаём ожидаемое время выхода в эфир, а не время начала генерации.
             time_text = current_time_text_at_offset(time_offset_sec)
             spoken_time_text = current_time_spoken_text_at_offset(time_offset_sec)
-            exact_time_text = exact_hour_announcement_text(self.cfg)
+            exact_time_text = exact_hour_announcement_text(self.cfg, time.localtime(time.time() + time_offset_sec))
             if exact_time_text:
                 hour_key = time.localtime(time.time() + time_offset_sec).tm_hour
                 if self.last_hour_announcement_hour == hour_key and not intro_allowed:
@@ -1413,8 +1405,8 @@ class RadioEngine:
             if isinstance(h, dict) and str(h.get("name", "")).strip()
         ]
         weather_text = ""
-        if self.cfg.get("weather_enabled", False):
-            if intro_allowed or random.random() < float(self.cfg.get("weather_context_chance", 0.25)):
+        if self.cfg.get("weather_enabled", False) and not (overrides and "weather_text" in overrides):
+            if random.random() < float(self.cfg.get("weather_context_chance", 0.25)):
                 weather_text = self.weather.get_weather_text()
         planned_mode = bool(overrides and overrides.get("plan_mode") == "prepared_program")
         news_items: List[Dict[str, Any]] = []
@@ -1430,10 +1422,10 @@ class RadioEngine:
                 else:
                     news_text = read_news_line(self.cfg)
         greeting_text = ""
-        if self.cfg.get("listener_greetings_enabled", True):
+        if self.cfg.get("listener_greetings_enabled", True) and not (overrides and "greeting_text" in overrides):
             due = (self.tracks_played - self.last_greeting_track_index) >= max(1, int(self.next_greeting_after or 1))
             chance_ok = random.random() < float(self.cfg.get("listener_greetings_chance", 0.22))
-            if due and (intro_allowed or chance_ok):
+            if due and chance_ok:
                 greeting_text = read_greeting_line(self.cfg)
         dj_plan = self._choose_dj_plan(bool(intro_allowed), bool(news_text), bool(weather_text))
         entertainment_block_index: Optional[int] = None
@@ -1449,7 +1441,7 @@ class RadioEngine:
         allow_omni_tags = (
             tts_backend in {"omnivoice", "omnivoice_tts", "omni", "omni_voice"}
             and bool(self.cfg.get("omnivoice_nonverbal_tags_enabled", True))
-            and random.random() < clamp(float(self.cfg.get("omnivoice_nonverbal_tags_chance", 0.25) or 0.25), 0.0, 1.0)
+            and random.random() < clamp(float(self.cfg.get("omnivoice_nonverbal_tags_chance", 0.25)), 0.0, 1.0)
         )
         ctx = {
             "station_name": str(self.cfg.get("station_name") or "Волна FM"),
@@ -1465,7 +1457,7 @@ class RadioEngine:
             "computer_minute": computer_minute,
             "daypart_text": daypart_name_for_hour(computer_hour),
             "time_offset_sec": time_offset_sec,
-            "expected_speech_time_text": time_text,
+            "expected_speech_time_text": (overrides or {}).get("time_text", time_text),
             "host_strict_clock_guard": bool(self.cfg.get("host_strict_clock_guard", True)),
             "exact_time_text": exact_time_text,
             "weather_text": weather_text,
@@ -1489,7 +1481,9 @@ class RadioEngine:
             ctx.update(entertainment_overrides)
         if overrides:
             for k, v in overrides.items():
-                if v not in [None, ""]:
+                if v is not None and (v != "" or k in {
+                    "time_text", "spoken_time_text", "exact_time_text", "greeting_text", "weather_text", "news_text",
+                }):
                     ctx[k] = v
         return ctx
 
@@ -1513,6 +1507,8 @@ class RadioEngine:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Optional[PreparedDJ]:
         selected_hosts, two = self._select_hosts_for_insert(bool(intro_allowed))
+        if not selected_hosts or str(self.cfg.get("tts_backend", "")).lower() in {"none", "off", "disabled"}:
+            return None
         text = ""
         ctx: Dict[str, Any] = {}
         if self.cfg.get("lm_enabled", True):
@@ -1721,7 +1717,14 @@ class RadioEngine:
             )
             log("Подготовка речевого блока отменена перед озвучкой")
             return None
-        mp3 = self.tts.get_or_create_dialogue_mp3(text, selected_hosts or self.cfg.get("hosts") or [])
+        try:
+            mp3 = self.tts.get_or_create_dialogue_mp3(text, selected_hosts)
+        except Exception:
+            self._release_content_reservations(
+                history_keys=list(ctx.get("entertainment_history_keys") or []),
+                news_items=list(ctx.get("news_items") or []), mode="tts_failed",
+            )
+            raise
         if not mp3:
             tts_backend = str(self.cfg.get("tts_backend", "")).strip().lower()
             if tts_backend in {"", "none", "off", "disabled"}:
@@ -1745,19 +1748,7 @@ class RadioEngine:
                 log(f"DJ segment: mp3 готов: {mp3} ({mp3.stat().st_size} байт)")
             except Exception:
                 log(f"DJ segment: mp3 готов: {mp3}")
-        if mark_aired:
-            self._record_host_text_as_aired(text)
-            try:
-                if ctx.get("greeting_text"):
-                    self.last_greeting_track_index = self.tracks_played
-                    lo = max(1, int(self.cfg.get("listener_greetings_every_tracks_min", 4) or 4))
-                    hi = max(lo, int(self.cfg.get("listener_greetings_every_tracks_max", 8) or 8))
-                    self.next_greeting_after = random.randint(lo, hi)
-                if ctx.get("exact_time_text"):
-                    self.last_hour_announcement_hour = time.localtime().tm_hour
-            except Exception:
-                pass
-        return PreparedDJ(
+        segment = PreparedDJ(
             mp3=mp3,
             text=text,
             previous_key=track_key(previous_track),
@@ -1765,10 +1756,27 @@ class RadioEngine:
             created_ts=time.time(),
             history_keys=list(ctx.get("entertainment_history_keys") or []),
             news_items=[dict(item) for item in (ctx.get("news_items") or []) if isinstance(item, dict)],
+            includes_greeting=bool(ctx.get("greeting_text")),
+            includes_time=bool(ctx.get("exact_time_text")),
         )
+        if mark_aired:
+            self._record_live_segment(segment)
+        return segment
+
+    def _record_live_segment(self, segment: PreparedDJ) -> None:
+        self._record_host_text_as_aired(segment.text)
+        self._mark_content_aired(segment.history_keys, segment.news_items, mode="live")
+        if segment.includes_greeting:
+            self.last_greeting_track_index = self.tracks_played
+            lo = max(1, int(self.cfg.get("listener_greetings_every_tracks_min", 4)))
+            hi = max(lo, int(self.cfg.get("listener_greetings_every_tracks_max", 8)))
+            self.next_greeting_after = random.randint(lo, hi)
+        if segment.includes_time:
+            self.last_hour_announcement_hour = time.localtime().tm_hour
 
     def make_dj_mp3(self) -> Optional[Path]:
-        prepared = self.take_prepared_dj(self.previous_track, self.peek_next_track())
+        next_track = self.peek_next_track()
+        prepared = self.take_prepared_dj(self.previous_track, next_track)
         if (
             not prepared
             and self.speech_blocks_played == 0
@@ -1776,48 +1784,16 @@ class RadioEngine:
             and str(self.cfg.get("startup_late_intro_policy", "discard")) == "first_break"
         ):
             prepared = self.take_late_startup_intro_if_any()
-        if prepared:
-            self._reserve_next_track(self.peek_next_track())
-            self.pending_live_segment = prepared
-            self.played_since_dj = 0
-            self.next_dj_after = self._random_dj_gap()
-            return prepared.mp3
-
-        if not self.cfg.get("never_block_for_dj", True) and self.cfg.get("live_blocking_dj_when_due", True) and self.should_insert_dj():
-            log("Live: вставка ведущих обязательна по интервалу, готовлю синхронно перед следующей музыкой")
-            seg = self.create_dj_segment(self.previous_track, self.peek_next_track(), intro_allowed=False, mark_aired=True)
-            if seg:
-                self._reserve_next_track(self.peek_next_track())
-                self.pending_live_segment = seg
-                self.played_since_dj = 0
-                self.next_dj_after = self._random_dj_gap()
-                return seg.mp3
-
-        # Живой эфир не должен замирать из-за LLM/TTS. Если заранее подготовленная
-        # вставка ещё не готова, лучше продолжить музыку и дождаться следующей
-        # подходящей вставки, чем держать локальный стрим в тишине.
-        if self.cfg.get("never_block_for_dj", True):
+        if not prepared and not self.cfg.get("never_block_for_dj", True) and self.cfg.get("live_blocking_dj_when_due", True):
+            prepared = self.create_dj_segment(self.previous_track, next_track, intro_allowed=False)
+        if not prepared:
             with self.prepare_lock:
-                alive = bool(self.prepare_thread and self.prepare_thread.is_alive())
-                if alive:
-                    self.prepared_status = "вставка ещё готовится, эфир продолжает музыку"
-                else:
-                    self.prepared_status = "готовой вставки нет, эфир продолжает музыку"
-            log("Готовой вставки ведущих нет — не блокирую эфир, продолжаю музыку")
+                busy = self.prepare_thread and self.prepare_thread.is_alive()
+                self.prepared_status = "вставка ещё готовится, эфир продолжает музыку" if busy else "готовой вставки нет, эфир продолжает музыку"
             return None
-
-        seg = self.create_dj_segment(self.previous_track, self.peek_next_track(), intro_allowed=self.speech_blocks_played == 0, mark_aired=True)
-        if seg:
-            self.pending_live_segment = seg
-            self.played_since_dj = 0
-            self.next_dj_after = self._random_dj_gap()
-            return seg.mp3
-        return None
-
-    def pre_generate(self) -> None:
-        # Старую стартовую предгенерацию выключаем: она показывала текст в панели,
-        # но не попадала в эфир. Теперь реальные вставки готовятся асинхронно во время музыки.
-        return
+        self._reserve_next_track(next_track)
+        self.pending_live_segment = prepared
+        return prepared.mp3
 
     def take_prepared_dj(self, previous_track: Optional[Track], next_track: Optional[Track]) -> Optional[PreparedDJ]:
         with self.prepare_lock:
@@ -1860,7 +1836,9 @@ class RadioEngine:
         with self.prepare_lock:
             if self.prepare_thread and self.prepare_thread.is_alive():
                 return
-            if self.prepared_dj and self.speech_blocks_played == 0 and self.prepared_dj.previous_key == track_key(None):
+            if (self.prepared_dj and self.speech_blocks_played == 0
+                    and self.prepared_dj.previous_key == track_key(None)
+                    and self.cfg.get("startup_late_intro_policy") == "first_break"):
                 # Не перетираем позднюю стартовую вставку обычной подготовкой.
                 self.prepared_status = "стартовая вставка готова и ждёт ближайший перерыв"
                 return
@@ -1906,8 +1884,11 @@ class RadioEngine:
                 with self.prepare_lock:
                     self.prepared_status = f"ошибка подготовки: {e}"
                 log(f"Не удалось заранее подготовить ведущих: {e}")
-        self.prepare_thread = threading.Thread(target=worker, name="PrepareDJ", daemon=True)
-        self.prepare_thread.start()
+        with self.prepare_lock:
+            if generation != self._prepare_generation or (self.prepare_thread and self.prepare_thread.is_alive()):
+                return
+            self.prepare_thread = threading.Thread(target=worker, name="PrepareDJ", daemon=True)
+            self.prepare_thread.start()
 
     def _audio_filter(self, path: Path, kind: str, duration_override: Optional[float] = None) -> str:
         if not self.cfg.get("fade_enabled", True):
@@ -1993,7 +1974,7 @@ class RadioEngine:
         if not self.cfg.get("jingle_enabled", True):
             return False
         chance = clamp(float(self.cfg.get("jingle_chance_after_speech", 0.55)), 0.0, 1.0)
-        if random.random() > chance:
+        if random.random() >= chance:
             return False
         jingle = self._pick_jingle()
         if jingle:
@@ -2029,7 +2010,7 @@ class RadioEngine:
         if (self.tracks_played - self.last_station_id_track_index) < every:
             return False
         chance = clamp(float(self.cfg.get("station_id_chance", 0.45)), 0.0, 1.0)
-        if random.random() > chance:
+        if random.random() >= chance:
             return False
         sid = self._pick_station_id_file()
         if sid:
@@ -2042,7 +2023,9 @@ class RadioEngine:
         if self.cfg.get("station_id_fallback_tts_enabled", False):
             texts = self.cfg.get("station_id_fallback_texts") or DEFAULT_CONFIG.get("station_id_fallback_texts") or []
             text = random.choice(list(texts)) if texts else "AI Радио. Музыка продолжается!"
-            hosts = self.cfg.get("hosts") or []
+            hosts, _ = self._select_hosts_for_insert()
+            if not hosts:
+                return False
             mp3 = self.tts.get_or_create_dialogue_mp3(text, hosts)
             if mp3:
                 self.last_station_id_track_index = self.tracks_played
@@ -2087,7 +2070,7 @@ class RadioEngine:
         duration = max(1.0, min(duration + 0.15, 90.0))
         bitrate = int(self.cfg.get("bitrate_kbps", 128))
         bed_vol = clamp(float(self.cfg.get("speech_bed_volume", 0.12)), 0.0, 1.0)
-        voice_vol = clamp(float(self.cfg.get("speech_voice_volume", 1.0)), 0.1, 2.0)
+        voice_vol = clamp(float(self.cfg.get("speech_voice_volume", 1.0)), 0.0, 2.0)
         fade = clamp(float(self.cfg.get("speech_bed_fade_sec", 0.6)), 0.0, max(0.0, duration / 2.0 - 0.05))
         voice_filter = self._audio_filter(speech_path, "speech") + f",volume={voice_vol:.3f}"
         bed_chain = f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={bed_vol:.3f},atrim=duration={duration:.3f}"
@@ -2140,9 +2123,9 @@ class RadioEngine:
             cmd += ["-t", f"{float(limit_sec):.3f}"]
         volume_filter = ""
         if kind == "speech":
-            volume_filter = f",volume={clamp(float(self.cfg.get('speech_voice_volume', 1.45)), 0.1, 3.0):.3f}"
+            volume_filter = f",volume={clamp(float(self.cfg.get('speech_voice_volume', 1.45)), 0.0, 3.0):.3f}"
         elif kind == "music":
-            volume_filter = f",volume={clamp(float(self.cfg.get('music_volume', 0.78)), 0.1, 1.5):.3f}"
+            volume_filter = f",volume={clamp(float(self.cfg.get('music_volume', 0.78)), 0.0, 1.5):.3f}"
         elif kind == "station_id":
             volume_filter = f",volume={clamp(float(self.cfg.get('station_id_volume', 1.0)), 0.0, 2.0):.3f}"
         cmd += [
@@ -2162,7 +2145,7 @@ class RadioEngine:
         return self._stream_path_plain_to_broadcast(path, kind)
 
 
-    def _start_live_prepare_timer_for_track(self, track: Track, planned_dj_after: bool) -> None:
+    def _start_live_prepare_timer_for_track(self, track: Track, planned_dj_after: bool) -> Optional[threading.Timer]:
         """Safety timer: if a live DJ insert is due after this song, start preparing
         at a configurable fraction of the song too. This makes the behaviour
         visible and robust: track-start preparation happens immediately, and the
@@ -2178,24 +2161,32 @@ class RadioEngine:
         if self.cfg.get("live_prepare_trace_logs", True):
             log(f"Live: контрольная подготовка ведущих запланирована через {delay:.1f} сек. ({fraction:.0%} трека)")
 
-        def timer() -> None:
-            end_at = time.time() + delay
-            while not self.stop_event.is_set() and time.time() < end_at:
-                if self.skip_event.is_set():
-                    return
-                time.sleep(0.25)
-            if self.stop_event.is_set() or self.skip_event.is_set():
-                return
-            # Если уже готово/готовится, start_prepare сам тихо не задублирует из-за lock.
-            self.start_prepare_dj_for_after_track(track, reason="mid_track")
+        def trigger() -> None:
+            if not self.stop_event.is_set() and not self.skip_event.is_set():
+                self.start_prepare_dj_for_after_track(track, reason="mid_track")
 
-        threading.Thread(target=timer, name="LivePrepareMidTrack", daemon=True).start()
+        timer = threading.Timer(delay, trigger)
+        timer.name = "LivePrepareMidTrack"
+        timer.daemon = True
+        timer.start()
+        return timer
 
     def _stream_track_to_broadcast(self, track: Track, planned_dj_after: bool) -> bool:
+        """Schedule one start trigger. A skipped track must not leave its timer running."""
         if planned_dj_after and self.cfg.get("live_prepare_at_track_start_when_due", True):
             self.start_prepare_dj_for_after_track(track, reason="track_start")
-        self._start_live_prepare_timer_for_track(track, planned_dj_after)
-        """Stream music and reserve its tail for a true music-to-speech crossfade."""
+        timer = self._start_live_prepare_timer_for_track(track, planned_dj_after)
+        self.pending_music_speech_transition = None
+        try:
+            finished = self._stream_track_with_takeover(track, planned_dj_after)
+            if not finished:
+                self.pending_music_speech_transition = None
+            return finished
+        finally:
+            if timer:
+                timer.cancel()
+
+    def _stream_track_with_takeover(self, track: Track, planned_dj_after: bool) -> bool:
         limit_sec: Optional[float] = None
         if planned_dj_after and self.cfg.get("speech_takeover_enabled", True):
             duration = ffprobe_duration(self.cfg, track.path)
@@ -2235,8 +2226,8 @@ class RadioEngine:
             music_duration_sec=music_duration,
             overlap_sec=overlap,
             bitrate_kbps=int(self.cfg.get("bitrate_kbps", 128) or 128),
-            music_volume=float(self.cfg.get("music_volume", 0.78) or 0.78),
-            speech_volume=float(self.cfg.get("speech_voice_volume", 1.45) or 1.45),
+            music_volume=float(self.cfg.get("music_volume", 0.78)),
+            speech_volume=float(self.cfg.get("speech_voice_volume", 1.45)),
         )
         log(f"Radio crossfade: хвост музыки и начало речи смешиваются {overlap:.1f} сек.")
         return self._run_ffmpeg_pipe_to_broadcast(cmd, [music_path, speech_path])
@@ -2264,10 +2255,12 @@ class RadioEngine:
 
     def _air_dj_segment(self) -> bool:
         mp3 = self.make_dj_mp3()
-        if not mp3 or self.stop_event.is_set():
-            return False
         seg = self.pending_live_segment
         self.pending_live_segment = None
+        if not mp3 or self.stop_event.is_set():
+            if seg:
+                self._release_content_reservations(history_keys=seg.history_keys, news_items=seg.news_items, mode="live_cancelled")
+            return False
         self.set_now("Ведущие в эфире", "speech")
         log("В эфире ведущие")
         transition = self.pending_music_speech_transition
@@ -2280,9 +2273,10 @@ class RadioEngine:
         else:
             ok = self._stream_path_to_broadcast(mp3, "speech")
         if ok:
+            self.played_since_dj = 0
+            self.next_dj_after = self._random_dj_gap()
             if seg:
-                self._record_host_text_as_aired(seg.text)
-                self._mark_content_aired(seg.history_keys, seg.news_items, mode="live")
+                self._record_live_segment(seg)
             with self.state_lock:
                 self.speech_blocks_played += 1
             self._stream_jingle_after_speech()
@@ -2307,7 +2301,12 @@ class RadioEngine:
         self.set_now("Готовлю стартовую вставку ведущих", "preparing")
         log("Готовлю стартовую вставку ведущих перед первой песней")
         seg = self.create_dj_segment(None, next_track, intro_allowed=True, mark_aired=False)
+        return self._play_startup_intro(seg, next_track)
+
+    def _play_startup_intro(self, seg: Optional[PreparedDJ], next_track: Optional[Track]) -> bool:
         if not seg or self.stop_event.is_set():
+            if seg:
+                self._release_content_reservations(history_keys=seg.history_keys, news_items=seg.news_items, mode="intro_cancelled")
             self.prepared_status = "стартовую вставку подготовить не удалось, запускаю музыку"
             log("Стартовую вставку подготовить не удалось — запускаю музыку")
             return False
@@ -2318,8 +2317,7 @@ class RadioEngine:
         log("В эфире стартовая вставка ведущих перед первой песней")
         ok = self._stream_path_to_broadcast(seg.mp3, "speech")
         if ok:
-            self._record_host_text_as_aired(seg.text)
-            self._mark_content_aired(seg.history_keys, seg.news_items, mode="live")
+            self._record_live_segment(seg)
             with self.state_lock:
                 self.speech_blocks_played += 1
             self._stream_jingle_after_speech()
@@ -2369,6 +2367,20 @@ class RadioEngine:
 
         self.prepare_thread = threading.Thread(target=worker, name="PrepareStartupDJ", daemon=True)
         self.prepare_thread.start()
+
+    def _expire_startup_intro(self) -> None:
+        with self.prepare_lock:
+            if self.cfg.get("startup_late_intro_policy", "discard") == "first_break":
+                self.prepared_status = "стартовая вставка ещё готовится и выйдет позже"
+                return
+            # Invalidate the still-running worker as well as a result that
+            # arrived between the final poll and the end of the wait window.
+            self._prepare_generation += 1
+            stale = self.prepared_dj
+            self.prepared_dj = None
+            self.prepared_status = "стартовая вставка не успела, пропускаю её"
+        if stale:
+            self._release_content_reservations(history_keys=stale.history_keys, news_items=stale.news_items, mode="late_intro")
 
     def _take_startup_intro_if_ready(self) -> Optional[PreparedDJ]:
         with self.prepare_lock:
@@ -2421,9 +2433,12 @@ class RadioEngine:
                 f"следующий № {restored.next_index + 1 if restored.next_index < len(restored.items) else 0}"
             )
 
-    def clear_show_plan(self, *, reason: str = "план очищен") -> int:
+    def clear_show_plan(self, *, reason: str = "план очищен", clear_saved: bool = True) -> int:
         with self.plan_lock:
             discarded = [*self.show_plan[self.show_plan_index :], *self.next_show_plan]
+            if clear_saved and not self.show_plan:
+                saved = self.show_plan_store.load()
+                discarded.extend(saved.items[saved.next_index:])
             count = len(discarded)
             self._plan_generation += 1
             self.show_plan = []
@@ -2433,37 +2448,38 @@ class RadioEngine:
             self.next_show_plan = []
             self._building_plan_audio_paths = []
             self.show_plan_status = reason
-        history_keys = [key for item in discarded for key in item.history_keys]
-        news_items = [news for item in discarded for news in item.news_items]
-        self._release_content_reservations(
-            history_keys=history_keys,
-            news_items=news_items,
-            mode="plan_discarded",
-        )
-        try:
-            self._plan_output_path().unlink(missing_ok=True)
-        except Exception as exc:
-            log(f"Не удалось удалить сохранённый план: {exc}")
-        self._sync_tts_cache_protection()
+            self._release_plan_items(discarded, "plan_discarded")
+            if clear_saved:
+                try:
+                    self.show_plan_store.clear()
+                except OSError as exc:
+                    self.set_error(f"Не удалось удалить сохранённый план: {exc}")
         return count
 
+    def _release_plan_items(self, discarded: List[PlannedItem], mode: str) -> None:
+        """Call under plan_lock, after removing items from the active lists."""
+        if not discarded:
+            return
+        retained = self.show_plan[self.show_plan_index:] + getattr(self, "next_show_plan", [])
+        keys, news = ShowPlanEditor.unused_reservations(discarded, retained)
+        if keys or news:
+            self._release_content_reservations(history_keys=keys, news_items=news, mode=mode)
+
     def _save_current_show_plan(self) -> None:
-        """Persist an edited plan without exposing a client-selected file path."""
+        """Only publish the active plan. Serialize edits, cursor updates and clears."""
         with self.plan_lock:
-            items = list(self.show_plan)
-            next_index = self.show_plan_index
             stale_indices = {
-                index for index, item in enumerate(items) if id(item) in self._show_plan_stale_audio_ids
+                index for index, item in enumerate(self.show_plan) if id(item) in self._show_plan_stale_audio_ids
             }
-        try:
-            self.show_plan_store.save(
-                items,
-                next_index=next_index,
-                stale_audio_indices=stale_indices,
-                metadata={"generation_seconds": self.show_plan_last_generation_sec},
-            )
-        except Exception as exc:
-            log(f"Не удалось сохранить отредактированный план эфира: {exc}")
+            try:
+                self.show_plan_store.save(
+                    self.show_plan,
+                    next_index=self.show_plan_active_index if self.show_plan_active_index >= 0 else self.show_plan_index,
+                    stale_audio_indices=stale_indices,
+                    metadata={"generation_seconds": self.show_plan_last_generation_sec},
+                )
+            except OSError as exc:
+                self.set_error(f"Не удалось сохранить план эфира: {exc}")
 
     def _show_plan_audio_is_current(self, item: PlannedItem) -> bool:
         return ShowPlanEditor.audio_is_current(item, self._show_plan_stale_audio_ids)
@@ -2502,19 +2518,19 @@ class RadioEngine:
                 raise ValueError("Редактировать текст можно только у речевого элемента.")
             original_text = item.text
 
-        if not rerender:
-            with self.plan_lock:
-                item.text = clean_text
+            if not rerender:
+                self._replace_plan_script(item, clean_text)
                 self._show_plan_stale_audio_ids.add(id(item))
                 self.show_plan_status = "текст шоу-плана изменён; для этого блока требуется озвучка"
+        if not rerender:
             self._save_current_show_plan()
-            self._sync_tts_cache_protection()
             return {"index": index, "text": clean_text, "audio_ready": False, "rerendered": False}
 
         # Keep the previous text/audio pair published until the replacement is
         # completely rendered.  A failed TTS request must not silently destroy
         # the last playable version of the block.
         with self.plan_lock:
+            self._plan_rerenders = getattr(self, "_plan_rerenders", 0) + 1
             self.show_plan_status = "переозвучиваю выбранный блок; прежняя озвучка пока сохранена"
         try:
             mp3 = self.tts.get_or_create_dialogue_mp3(clean_text, self.cfg.get("hosts") or [])
@@ -2525,12 +2541,17 @@ class RadioEngine:
             with self.plan_lock:
                 self.show_plan_status = "переозвучивание не удалось; прежняя озвучка сохранена"
             raise ValueError(f"Не удалось переозвучить текст; прежняя озвучка сохранена: {exc}") from exc
+        finally:
+            with self.plan_lock:
+                self._plan_rerenders -= 1
         with self.plan_lock:
             # Do not publish an MP3 if a later edit changed the same item while
             # TTS was working.
             if zero_index >= len(self.show_plan) or self.show_plan[zero_index] is not item or item.text != original_text:
                 raise ValueError("Текст изменился во время озвучки; повторите переозвучивание.")
-            item.text = clean_text
+            if zero_index <= self.show_plan_active_index or zero_index < self.show_plan_index:
+                raise ValueError("Этот блок уже вышел в эфир во время переозвучивания.")
+            self._replace_plan_script(item, clean_text)
             item.path = mp3
             item.duration_sec = max(0.0, duration)
             self._show_plan_stale_audio_ids.discard(id(item))
@@ -2539,9 +2560,19 @@ class RadioEngine:
         self._sync_tts_cache_protection()
         return {"index": index, "text": clean_text, "audio_ready": True, "rerendered": True}
 
+    def _replace_plan_script(self, item: PlannedItem, text: str) -> None:
+        if item.text == text:
+            return
+        original = PlannedItem("speech", item.path, item.title, history_keys=item.history_keys, news_items=item.news_items)
+        item.text = text
+        item.history_keys = []
+        item.news_items = []
+        self._release_plan_items([original], "plan_script_changed")
+
     def mutate_show_plan_item(self, index: int, action: str, *, target_index: int = 0) -> Dict[str, Any]:
         """Apply a safe structural edit to a future show-plan item."""
         with self.plan_lock:
+            before = self.show_plan[index - 1] if 1 <= index <= len(self.show_plan) else None
             result = ShowPlanEditor.mutate(
                 self.show_plan,
                 self._show_plan_stale_audio_ids,
@@ -2551,6 +2582,8 @@ class RadioEngine:
                 active_index=self.show_plan_active_index,
                 next_index=self.show_plan_index,
             )
+            if result["action"] == "delete" and before:
+                self._release_plan_items([before], "plan_item_deleted")
             self.show_plan_status = "шоу-план обновлён"
         self._save_current_show_plan()
         self._sync_tts_cache_protection()
@@ -2565,7 +2598,15 @@ class RadioEngine:
                         return []
             with self.plan_lock:
                 self._building_plan_audio_paths = []
-            return self._build_preplanned_show_locked(generation)
+            try:
+                return self._build_preplanned_show_locked(generation)
+            except Exception:
+                with self.plan_lock:
+                    self._release_plan_items(self._plan_draft, "plan_generation_failed")
+                    self._discard_unpublished_plan_audio(self._plan_draft)
+                raise
+            finally:
+                self._plan_draft = []
 
     def _build_preplanned_show_locked(self, generation: Optional[int] = None) -> List[PlannedItem]:
         """Builds and pre-renders a realistic radio show for a target duration.
@@ -2585,6 +2626,21 @@ class RadioEngine:
         log(self.show_plan_status)
 
         # Select enough tracks first, so every speech block knows the real previous/next track.
+        # Generate from a private copy. A cancelled draft must not consume the
+        # live queue, especially a song already announced by the hosts.
+        tracks = list(self.tracks)
+        if not tracks:
+            self.show_plan_status = "не удалось построить план: нет треков"
+            return []
+        with self.plan_lock:
+            last_path = next((item.path for item in reversed(self.show_plan) if item.kind == "music"), None)
+        if self.cfg.get("shuffle", True):
+            random.shuffle(tracks)
+            if len(tracks) > 1 and tracks[0].path == last_path:
+                tracks.append(tracks.pop(0))
+        else:
+            start = next((i + 1 for i, track in enumerate(tracks) if track.path == last_path), 0)
+            tracks = tracks[start:] + tracks[:start]
         selected: List[Tuple[Track, float]] = []
         total_music = 0.0
         guard = 0
@@ -2595,18 +2651,13 @@ class RadioEngine:
                         return []
             self.show_plan_progress = {"current": int(min(total_music, target_sec)), "total": int(target_sec), "percent": int(min(35, (total_music / max(1.0, target_sec)) * 35)), "detail": f"музыкальная сетка: {len(selected)} треков, {total_music/60:.1f}/{target_sec/60:.0f} мин"}
             guard += 1
-            tr = self.pop_next_track()
-            if not tr:
-                break
+            tr = tracks[(guard - 1) % len(tracks)]
             dur = ffprobe_duration(self.cfg, tr.path) or 210.0
             dur = max(30.0, float(dur))
             selected.append((tr, dur))
             total_music += dur
-        if not selected:
-            self.show_plan_status = "не удалось построить план: нет треков"
-            return []
-
         items: List[PlannedItem] = []
+        self._plan_draft = items
         planned_elapsed = 0.0
         planned_speech_blocks = 0
         start_ts = time.time()
@@ -2618,7 +2669,7 @@ class RadioEngine:
             main = f"{ts.tm_hour:02d}:{ts.tm_min:02d}, {RUS_WEEKDAYS[ts.tm_wday]}, {ts.tm_mday} {RUS_MONTHS[ts.tm_mon-1]} {ts.tm_year}"
             spoken = current_time_spoken_text_at_offset((start_ts + elapsed) - time.time())
             exact = ""
-            if self.cfg.get("exact_hour_time_announce_enabled", True) and ts.tm_min <= int(self.cfg.get("exact_hour_window_minutes", 3) or 3):
+            if self.cfg.get("exact_hour_time_announce_enabled", True) and ts.tm_min <= int(self.cfg.get("exact_hour_window_minutes", 3)):
                 if ts.tm_hour not in announced_hours:
                     exact = exact_hour_announcement_text(self.cfg, ts)
                     announced_hours.add(ts.tm_hour)
@@ -2632,17 +2683,19 @@ class RadioEngine:
                         return
             self.show_plan_status = f"генерирую и озвучиваю блок ведущих: {reason}"
             self.show_plan_progress = {"current": int(min(planned_elapsed, target_sec)), "total": int(target_sec), "percent": int(35 + min(55, (planned_elapsed / max(1.0, target_sec)) * 55)), "detail": self.show_plan_status}
-            length = "intro_long" if (intro and self.cfg.get("show_plan_intro_long_opening", True)) else ("medium" if intro else ("long" if random.random() < float(self.cfg.get("show_plan_long_block_chance", 0.24) or 0.24) else random.choice(["short", "medium", "medium"])))
+            length = "intro_long" if (intro and self.cfg.get("show_plan_intro_long_opening", True)) else ("medium" if intro else ("long" if random.random() < float(self.cfg.get("show_plan_long_block_chance", 0.24)) else random.choice(["short", "medium", "medium"])))
             length, instruction = self._planned_dj_instruction(length)
-            ttext, spoken_ttext, exact = plan_time_text(elapsed)
+            include_time = self.cfg.get("time_context_enabled", True) and random.random() < float(self.cfg.get("time_context_chance", 1.0))
+            ttext, spoken_ttext, exact = plan_time_text(elapsed) if include_time else ("", "", "")
             greeting = ""
-            if self.cfg.get("listener_greetings_enabled", True) and (intro or random.random() < float(self.cfg.get("listener_greetings_chance", 0.22) or 0.22)):
+            if self.cfg.get("listener_greetings_enabled", True) and random.random() < float(self.cfg.get("listener_greetings_chance", 0.22)):
                 if self.cfg.get("show_plan_unique_greetings", True):
                     greeting = read_greeting_line_unique(self.cfg, used_greetings)
                 else:
                     greeting = read_greeting_line(self.cfg)
-            weather = self.weather.get_weather_text() if self.cfg.get("weather_enabled", False) and random.random() < float(self.cfg.get("weather_context_chance", 0.25) or 0.25) else ""
+            weather = self.weather.get_weather_text() if self.cfg.get("weather_enabled", False) and random.random() < float(self.cfg.get("weather_context_chance", 0.25)) else ""
             overrides = {
+                "time_offset_sec": start_ts + elapsed - time.time(),
                 "time_text": ttext,
                 "spoken_time_text": spoken_ttext,
                 "exact_time_text": exact,
@@ -2672,22 +2725,15 @@ class RadioEngine:
             )
             if not seg:
                 return
-            dur = ffprobe_duration(self.cfg, seg.mp3) or 25.0
-            items.append(PlannedItem(
-                kind="speech",
-                path=seg.mp3,
-                title="Ведущие в эфире",
-                text=seg.text,
-                duration_sec=float(dur),
-                history_keys=list(seg.history_keys),
-                news_items=[dict(item) for item in seg.news_items],
-            ))
-            # TTS may run bounded cleanup after each synthesis call while the
-            # plan is still local to this builder. Protect the fresh file now,
-            # before the item is published to ``self.show_plan``.
+            speech = PlannedItem(
+                kind="speech", path=seg.mp3, title="Ведущие в эфире", text=seg.text,
+                history_keys=list(seg.history_keys), news_items=[dict(item) for item in seg.news_items],
+            )
+            items.append(speech)
             with self.plan_lock:
                 self._building_plan_audio_paths.append(seg.mp3)
-            planned_elapsed += float(dur)
+            speech.duration_sec = float(ffprobe_duration(self.cfg, seg.mp3) or 25.0)
+            planned_elapsed += speech.duration_sec
             planned_speech_blocks += 1
             # A rendered plan is scheduled material, not an aired broadcast.  In
             # particular it must not leak into listener-facing history/state.
@@ -2709,85 +2755,17 @@ class RadioEngine:
                 since_speech = 0
                 gap = random.randint(min_gap, max_gap)
 
-        if generation is not None:
-            with self.plan_lock:
-                if generation != self._plan_generation:
-                    self._release_content_reservations(
-                        history_keys=[key for item in items for key in item.history_keys],
-                        news_items=[news for item in items for news in item.news_items],
-                        mode="plan_generation_cancelled",
-                    )
-                    self._discard_unpublished_plan_audio(items)
-                    return []
         self.show_plan_last_generation_sec = max(0.0, time.time() - generation_started_ts)
-        meta = {
-            "target_minutes": float(self.cfg.get("show_plan_duration_minutes", 15) or 15),
-            "estimated_seconds": planned_elapsed,
-            "generation_seconds": self.show_plan_last_generation_sec,
-            "music_plan": [
-                {"title": tr.display_name, "path": str(tr.path), "duration_sec": dur}
-                for tr, dur in selected
-            ],
-        }
-        if generation is not None:
-            with self.plan_lock:
-                if generation != self._plan_generation:
-                    self._release_content_reservations(
-                        history_keys=[key for item in items for key in item.history_keys],
-                        news_items=[news for item in items for news in item.news_items],
-                        mode="plan_generation_cancelled",
-                    )
-                    self._discard_unpublished_plan_audio(items)
-                    return []
-        try:
-            self.show_plan_store.save(items, next_index=0, metadata=meta)
-        except Exception as e:
-            log(f"Не удалось сохранить план эфира: {e}")
-        self._sync_tts_cache_protection()
+        # The publisher below owns the generation check, rollback and persistence.
+        # In particular a continuation may never overwrite the current plan file.
         self.show_plan_status = f"программа готова: {len(items)} элементов, {planned_elapsed/60:.1f} мин; генерация заняла {self.show_plan_last_generation_sec/60:.1f} мин"
         self.show_plan_progress = {"current": int(planned_elapsed), "total": int(max(planned_elapsed, target_sec)), "percent": 100, "detail": "готово: музыка + речь + переходы"}
         log(self.show_plan_status)
         return items
 
     def _start_prepare_next_show_plan(self) -> None:
-        if not self.cfg.get("show_plan_continuous_extend", True):
-            return
-        with self.plan_lock:
-            if self.next_show_plan:
-                return
-            if self.plan_prepare_thread and self.plan_prepare_thread.is_alive():
-                return
-            generation = self._plan_generation
-            def worker() -> None:
-                try:
-                    self.show_plan_status = "заранее готовлю следующий блок планового эфира..."
-                    log(self.show_plan_status)
-                    items = self._build_preplanned_show(generation)
-                    with self.plan_lock:
-                        if generation != self._plan_generation:
-                            return
-                        self.next_show_plan = items
-                        self._building_plan_audio_paths = []
-                    if items:
-                        self.show_plan_status = f"следующий блок готов: {len(items)} элементов"
-                        self.show_plan_progress = {"current": len(items), "total": len(items), "percent": 100, "detail": self.show_plan_status}
-                        log(self.show_plan_status)
-                except Exception as e:
-                    self.show_plan_status = f"следующий план не собрался: {e}"
-                    log(self.show_plan_status)
-                finally:
-                    with self.plan_lock:
-                        if self._plan_cancel_requested_generation == generation:
-                            self._plan_cancel_requested_generation = None
-                            self.show_plan_status = "подготовка следующего блока отменена"
-                            self.show_plan_progress = {
-                                "current": 0,
-                                "total": 0,
-                                "percent": 0,
-                                "detail": "отменено пользователем",
-                            }
-            self.plan_prepare_thread = threading.Thread(target=worker, name="PrepareNextShowPlan", daemon=True)
-            self.plan_prepare_thread.start()
+        if self.cfg.get("show_plan_continuous_extend", True):
+            self._start_plan_job(continuation=True)
 
     def start_track_profiles_build(self, limit: Optional[int] = None, force_existing: Optional[bool] = None) -> bool:
         """Build/update cache\track_profiles.json in background from the web panel."""
@@ -2808,6 +2786,7 @@ class RadioEngine:
                 env["PYTHONUNBUFFERED"] = "1"
                 # По умолчанию достраиваем только новые треки. Если включить галку
                 # "пересобрать существующие", старые профили тоже обновятся.
+                env["AI_TRUCK_RADIO_CONFIG"] = str(self.config_path)
                 env["AI_TRUCK_RADIO_TRACK_PROFILE_FORCE"] = "1" if force else "0"
                 if limit and int(limit) > 0:
                     env["AI_TRUCK_RADIO_TRACK_PROFILE_LIMIT"] = str(int(limit))
@@ -2886,68 +2865,84 @@ class RadioEngine:
         return True
 
     def start_show_plan_generation(self, duration_minutes: Optional[int] = None, *, preserve_planned_mode: bool = False) -> bool:
-        with self.plan_lock:
-            if self.plan_prepare_thread and self.plan_prepare_thread.is_alive():
+        return self._start_plan_job(
+            continuation=False, duration_minutes=duration_minutes, preserve_planned_mode=preserve_planned_mode,
+        )
+
+    def _start_plan_job(
+        self, *, continuation: bool, duration_minutes: Optional[int] = None, preserve_planned_mode: bool = False
+    ) -> bool:
+        with self.config_lock, self.plan_lock:
+            if (continuation and self.next_show_plan) or (self.plan_prepare_thread and self.plan_prepare_thread.is_alive()):
                 return False
+            if not continuation:
+                updates: Dict[str, Any] = {"show_plan_rebuild_on_start": False}
+                if duration_minutes:
+                    updates["show_plan_duration_minutes"] = int(duration_minutes)
+                # Leave any previous ready plan and its mode intact until publication.
+                if not preserve_planned_mode and not self.show_plan:
+                    updates["show_plan_enabled"] = False
+                self._persist_config_updates(updates)
             self._plan_generation += 1
-            generation = self._plan_generation
             self._plan_cancel_requested_generation = None
-        initial_updates: Dict[str, Any] = {}
-        if duration_minutes:
-            initial_updates["show_plan_duration_minutes"] = int(duration_minutes)
-        # Generation itself must not switch the running radio into planned mode.
-        # The worker below does so only after a complete, playable plan exists.
-        if not preserve_planned_mode:
-            initial_updates["show_plan_enabled"] = False
-        initial_updates["show_plan_rebuild_on_start"] = False
-        self._persist_config_updates(initial_updates)
-        def worker() -> None:
-            try:
-                items = self._build_preplanned_show(generation)
-                with self.plan_lock:
-                    if generation != self._plan_generation:
-                        return
+            self.plan_prepare_thread = threading.Thread(
+                target=self._run_plan_job, args=(self._plan_generation, continuation),
+                name="PrepareNextShowPlan" if continuation else "GenerateShowPlan", daemon=True,
+            )
+            self.plan_prepare_thread.start()
+            return True
+
+    def _run_plan_job(self, generation: int, continuation: bool) -> None:
+        try:
+            items = self._build_preplanned_show(generation)
+            with self.config_lock, self.plan_lock:
+                if generation != self._plan_generation:
+                    self._release_plan_items(items, "plan_generation_cancelled")
+                    self._discard_unpublished_plan_audio(items)
+                    return
+                self._building_plan_audio_paths = []
+                if not items:
+                    self.show_plan_status = "подготовленный эфир не удалось собрать"
+                    self.show_plan_progress = {"current": 0, "total": 1, "percent": 0, "detail": self.show_plan_status}
+                    return
+                if continuation:
+                    self.next_show_plan = items
+                    self.show_plan_status = f"следующий блок готов: {len(items)} элементов"
+                else:
+                    auto_enable = bool(self.cfg.get("show_plan_auto_enable_after_generation", True))
+                    try:
+                        self._persist_config_updates({"show_plan_enabled": auto_enable})
+                    except OSError:
+                        self._release_plan_items(items, "plan_config_failed")
+                        self._discard_unpublished_plan_audio(items)
+                        raise
+                    discarded = self.show_plan[self.show_plan_index:] + self.next_show_plan
                     self.show_plan = items
                     self.show_plan_index = 0
                     self.show_plan_active_index = -1
                     self._show_plan_stale_audio_ids.clear()
                     self.next_show_plan = []
-                    self._building_plan_audio_paths = []
-                self._save_current_show_plan()
-                if items:
-                    auto_enable = bool(self.cfg.get("show_plan_auto_enable_after_generation", True))
-                    self._persist_config_updates({"show_plan_enabled": auto_enable})
+                    self._release_plan_items(discarded, "plan_replaced")
+                    self._save_current_show_plan()
                     self.show_plan_status = (
                         f"подготовленный эфир готов и включён: {len(items)} элементов"
                         if auto_enable else f"подготовленный эфир готов: {len(items)} элементов; включите плановый режим вручную"
                     )
-                    self.show_plan_progress = {"current": len(items), "total": len(items), "percent": 100, "detail": self.show_plan_status}
-                else:
-                    self.show_plan_status = "подготовленный эфир не удалось собрать"
-                    self.show_plan_progress = {"current": 0, "total": 1, "percent": 0, "detail": self.show_plan_status}
-            except Exception as e:
-                self.show_plan_status = f"ошибка подготовки эфира: {e}"
-                log(self.show_plan_status)
-            finally:
-                with self.plan_lock:
-                    if self._plan_cancel_requested_generation == generation:
-                        self._plan_cancel_requested_generation = None
-                        self.show_plan_status = "подготовка плана отменена"
-                        self.show_plan_progress = {
-                            "current": 0,
-                            "total": 0,
-                            "percent": 0,
-                            "detail": "отменено пользователем",
-                        }
-        with self.plan_lock:
-            self.plan_prepare_thread = threading.Thread(target=worker, name="GenerateShowPlan", daemon=True)
-            self.plan_prepare_thread.start()
-        return True
+                self.show_plan_progress = {"current": len(items), "total": len(items), "percent": 100, "detail": self.show_plan_status}
+        except Exception as exc:
+            self.show_plan_status = f"ошибка подготовки эфира: {exc}"
+            log(self.show_plan_status)
+        finally:
+            with self.plan_lock:
+                if self._plan_cancel_requested_generation == generation:
+                    self._plan_cancel_requested_generation = None
+                    self.show_plan_status = "подготовка плана отменена"
+                    self.show_plan_progress = {"current": 0, "total": 0, "percent": 0, "detail": "отменено пользователем"}
 
     def cancel_show_plan_generation(self) -> bool:
         """Cancel publication of the active plan build and ask its loops to stop."""
         with self.plan_lock:
-            if not self.plan_prepare_thread or not self.plan_prepare_thread.is_alive():
+            if not self.plan_prepare_thread or not self.plan_prepare_thread.is_alive() or self._plan_cancel_requested_generation is not None:
                 return False
             cancelled_generation = self._plan_generation
             self._plan_cancel_requested_generation = cancelled_generation
@@ -3013,16 +3008,17 @@ class RadioEngine:
             if item is None:
                 self._broadcast_silence(0.5)
                 continue
-            gen_margin_min = max(float(self.cfg.get("show_plan_prepare_next_threshold_minutes", 4) or 4), (float(self.show_plan_last_generation_sec or 0.0) / 60.0) + 1.0)
+            gen_margin_min = max(float(self.cfg.get("show_plan_prepare_next_threshold_minutes", 4)), (float(self.show_plan_last_generation_sec or 0.0) / 60.0) + 1.0)
             fraction_threshold = clamp(float(self.cfg.get("show_plan_prepare_next_fraction", 0.50) or 0.50), 0.10, 0.90)
             progress_fraction = active_index / total_plan_items
-            need_next_by_items = remaining_items <= int(self.cfg.get("show_plan_prepare_next_threshold_items", 3) or 3)
+            need_next_by_items = remaining_items <= int(self.cfg.get("show_plan_prepare_next_threshold_items", 3))
             need_next_by_time = remaining_sec <= gen_margin_min * 60.0
             need_next_by_fraction = progress_fraction >= fraction_threshold
             if need_next_by_items or need_next_by_time or need_next_by_fraction:
                 reason = "по половине программы" if need_next_by_fraction else ("по времени до конца" if need_next_by_time else "по оставшимся элементам")
                 log(f"Плановый эфир: запускаю подготовку следующего плана заранее ({reason}); прогресс {progress_fraction:.0%}, осталось {remaining_sec/60:.1f} мин")
                 self._start_prepare_next_show_plan()
+            interrupted = False
             if item.kind == "speech":
                 self.set_now(item.title or "Ведущие", "speech")
                 log(f"Плановый эфир: ведущие ({active_index}/{total_plan_items})")
@@ -3037,15 +3033,18 @@ class RadioEngine:
                 if ok:
                     self._record_host_text_as_aired(item.text)
                     self._mark_content_aired(item.history_keys, item.news_items, mode="planned")
+                    with self.plan_lock:
+                        ShowPlanEditor.remove_aired_reservations(
+                            item, self.show_plan[self.show_plan_index:] + self.next_show_plan
+                        )
                     with self.state_lock:
                         self.speech_blocks_played += 1
                     self._stream_jingle_after_speech()
                 else:
-                    self._release_content_reservations(
-                        history_keys=item.history_keys,
-                        news_items=item.news_items,
-                        mode="planned_stream_failed",
-                    )
+                    with self.plan_lock:
+                        interrupted = self.stop_event.is_set() and self.show_plan_active_index == item_index
+                        if not interrupted:
+                            self._release_plan_items([item], "planned_stream_failed")
                 self._transition_pause()
             else:
                 self.set_now(item.title, "music")
@@ -3056,8 +3055,8 @@ class RadioEngine:
                     next_speech = self.show_plan[self.show_plan_index] if next_is_speech else None
                 limit_sec = None
                 if next_is_speech and self.cfg.get("speech_takeover_enabled", True):
-                    takeover = max(0.0, float(self.cfg.get("speech_takeover_sec", 1.15) or 1.15))
-                    if item.duration_sec > takeover + 45:
+                    takeover = max(0.0, float(self.cfg.get("speech_takeover_sec", 1.15)))
+                    if takeover > 0.05 and item.duration_sec > takeover + 45 and next_speech and self._show_plan_audio_is_current(next_speech):
                         limit_sec = max(1.0, item.duration_sec - takeover)
                         if next_speech and self.cfg.get("speech_takeover_crossfade_enabled", True):
                             self.pending_music_speech_transition = (
@@ -3068,13 +3067,18 @@ class RadioEngine:
                             )
                         log(f"Плановый segue: перехватываю хвост трека на {takeover:.1f} сек., чтобы ведущие вошли без тишины")
                 music_ok = self._stream_path_plain_to_broadcast(item.path, "music", limit_sec=limit_sec)
-                if not music_ok:
+                if music_ok:
+                    with self.state_lock:
+                        self.tracks_played += 1
+                else:
+                    interrupted = self.stop_event.is_set()
                     self.pending_music_speech_transition = None
-                with self.state_lock:
-                    self.tracks_played += 1
                 self._transition_pause()
             with self.plan_lock:
                 if self.show_plan_active_index == item_index:
+                    if interrupted:
+                        # Stop is resumable, unlike an explicit skip.
+                        self.show_plan_index = item_index
                     self.show_plan_active_index = -1
             self._save_current_show_plan()
             # A skip belongs to one item only.  Leaving it set fast-forwards all
@@ -3083,74 +3087,64 @@ class RadioEngine:
         if self.stop_event.is_set():
             return
         with self.plan_lock:
-            plan_finished = self.show_plan_index >= len(self.show_plan)
-        if plan_finished:
+            if self.show_plan_index < len(self.show_plan):
+                return
+            if self._activate_continuation():
+                return
+        if self.cfg.get("show_plan_continuous_extend", True):
+            self.show_plan_status = "программа закончилась, готовлю следующий блок"
+            self._start_prepare_next_show_plan()
+            self._air_filler_music_until_next_plan()
+        else:
             with self.plan_lock:
-                if self.next_show_plan:
-                    self.show_plan = self.next_show_plan
-                    self.next_show_plan = []
-                    self.show_plan_index = 0
-                    self.show_plan_active_index = -1
-                    self.show_plan_status = f"перешёл на следующий подготовленный блок: {len(self.show_plan)} элементов"
-                    self._save_current_show_plan()
-                    return
-            if self.cfg.get("show_plan_continuous_extend", True):
-                with self.plan_lock:
-                    self.show_plan_status = "программа закончилась; следующий блок ещё готовится — держу эфир случайной музыкой"
-                log(self.show_plan_status)
-                self._start_prepare_next_show_plan()
-                with self.plan_lock:
-                    self.show_plan = []
-                    self.show_plan_index = 0
-                self._save_current_show_plan()
-                if self.cfg.get("show_plan_fill_music_while_generating", True):
-                    self._air_filler_music_until_next_plan()
-            else:
-                with self.plan_lock:
-                    self.show_plan_status = "плановый эфир закончился"
-                    self.show_plan = []
-                    self.show_plan_index = 0
-                self._save_current_show_plan()
-                if self.cfg.get("show_plan_live_after_exhausted", True):
-                    self._persist_config_updates({"show_plan_enabled": False})
+                self.show_plan_status = "плановый эфир закончился"
+                self.show_plan = []
+                self.show_plan_index = 0
+            self._save_current_show_plan()
+            if self.cfg.get("show_plan_live_after_exhausted", True):
+                self._persist_config_updates({"show_plan_enabled": False})
+
+    def _activate_continuation(self) -> bool:
+        """Called under plan_lock when the current block has ended."""
+        if not self.next_show_plan:
+            return False
+        self.show_plan = self.next_show_plan
+        self.next_show_plan = []
+        self.show_plan_index = 0
+        self.show_plan_active_index = -1
+        self._show_plan_stale_audio_ids.clear()
+        self.show_plan_status = f"следующий подготовленный блок принят в эфир: {len(self.show_plan)} элементов"
+        self._save_current_show_plan()
+        return True
 
     def _air_filler_music_until_next_plan(self) -> None:
-        """Keep the station alive with random music while the next prepared
-        program is still rendering. Tracks popped here are removed from the
-        normal queue, so the next generated plan will not immediately reuse them.
-        """
-        while not self.stop_event.is_set():
+        """Wait for the existing job without consuming another plan or stale skips."""
+        while not self.stop_event.is_set() and self.cfg.get("show_plan_enabled", True):
             with self.plan_lock:
-                if self.next_show_plan:
-                    self.show_plan = self.next_show_plan
-                    self.next_show_plan = []
-                    self.show_plan_index = 0
-                    self.show_plan_active_index = -1
-                    self.show_plan_status = f"следующий подготовленный блок принят в эфир: {len(self.show_plan)} элементов"
-                    log(self.show_plan_status)
-                    self._save_current_show_plan()
+                if self._activate_continuation() or self.show_plan_index < len(self.show_plan):
                     return
                 still_generating = bool(self.plan_prepare_thread and self.plan_prepare_thread.is_alive())
             if not still_generating:
-                # Попробуем запустить ещё раз; если не стартует, уйдём в live/тишину по настройкам.
-                self._start_prepare_next_show_plan()
-                with self.plan_lock:
-                    still_generating = bool(self.plan_prepare_thread and self.plan_prepare_thread.is_alive())
-                if not still_generating:
-                    if self.cfg.get("show_plan_live_after_exhausted", True):
-                        self._persist_config_updates({"show_plan_enabled": False})
-                    return
+                if self.cfg.get("show_plan_live_after_exhausted", True):
+                    self._persist_config_updates({"show_plan_enabled": False})
+                else:
+                    self._broadcast_silence(1)
+                return
+            self.skip_event.clear()
+            if not self.cfg.get("show_plan_fill_music_while_generating", True):
+                self._broadcast_silence(1)
+                continue
             tr = self.pop_next_track()
             if not tr:
                 self._broadcast_silence(2)
                 continue
             self.set_now("Музыкальная пауза, пока готовится следующий блок: " + tr.display_name, "music")
-            log("План готовится, временно играет музыка: " + tr.display_name)
-            self._stream_track_to_broadcast(tr, planned_dj_after=False)
-            self.previous_track = tr
-            with self.state_lock:
-                self.tracks_played += 1
-            self._transition_pause()
+            if self._stream_track_to_broadcast(tr, planned_dj_after=False):
+                self.previous_track = tr
+                with self.state_lock:
+                    self.tracks_played += 1
+                self._transition_pause()
+            self.skip_event.clear()
 
     def _broadcast_loop(self) -> None:
         """Always unblock stream subscribers, even after an unexpected runtime error."""
@@ -3200,29 +3194,10 @@ class RadioEngine:
                         if intro_seg:
                             break
                         self._broadcast_silence(0.25)
-                    if intro_seg and not self.stop_event.is_set():
-                        self._record_host_text_as_aired(intro_seg.text)
-                        self.set_now("Ведущие открывают эфир", "speech")
-                        log("В эфире стартовая вставка ведущих")
-                        intro_ok = self._stream_path_to_broadcast(intro_seg.mp3, "speech")
-                        with self.state_lock:
-                            self.speech_blocks_played += 1
-                        if intro_ok:
-                            self._stream_jingle_after_speech()
-                        self._transition_pause()
-                        self.played_since_dj = 0
-                        self.next_dj_after = self._random_dj_gap()
+                    if intro_seg:
+                        self._play_startup_intro(intro_seg, self.peek_next_track())
                     else:
-                        with self.prepare_lock:
-                            if self.prepare_thread and self.prepare_thread.is_alive():
-                                if str(self.cfg.get("startup_late_intro_policy", "discard")) == "first_break":
-                                    self.prepared_status = "стартовая вставка ещё готовится и выйдет позже"
-                                else:
-                                    self.prepared_dj = None
-                                    self.prepared_status = "стартовая вставка не успела, пропускаю её"
-                            else:
-                                self.prepared_status = "стартовая вставка не готова, запускаю музыку"
-                        log("Стартовая вставка не успела подготовиться — запускаю музыку без ожидания")
+                        self._expire_startup_intro()
 
             dj_due_before_music = self.should_insert_dj()
             if dj_due_before_music and not self.skip_event.is_set():
@@ -3241,11 +3216,6 @@ class RadioEngine:
             log(f"Играет: {track.display_name}")
             # Пока песня звучит, готовим следующую речь, если по плану она нужна после этой песни.
             planned_dj_after = self.should_insert_after_current_track()
-            if planned_dj_after:
-                log(f"Live: после текущего трека должна быть речь, запускаю подготовку прямо в начале трека: {track.display_name}")
-                self.start_prepare_dj_for_after_track(track, reason="track_start")
-            else:
-                self.start_prepare_dj_for_after_track(track, reason="before_music")
             finished = self._stream_track_to_broadcast(track, planned_dj_after)
             if finished:
                 self.previous_track = track
@@ -3266,8 +3236,8 @@ class RadioEngine:
     def _persist_config_updates(self, updates: Dict[str, Any]) -> None:
         """Persist small internal state switches without replacing runtime clients."""
         with self.config_lock:
+            save_json(self.config_path, {**self.cfg, **updates})
             self.cfg.update(updates)
-            save_json(CONFIG_PATH, self.cfg)
 
     def _update_config_locked(self, updates: Dict[str, Any]) -> None:
         before_cfg = dict(self.cfg)
@@ -3280,7 +3250,7 @@ class RadioEngine:
         cache_dir = rel_path(new_cfg, "cache_dir")
         music_dir.mkdir(parents=True, exist_ok=True)
         cache_dir.mkdir(parents=True, exist_ok=True)
-        save_json(CONFIG_PATH, new_cfg)
+        save_json(self.config_path, new_cfg)
         with self.prepare_lock:
             # Invalidate in-flight work before replacing clients/settings.
             self._prepare_generation += 1
@@ -3290,18 +3260,14 @@ class RadioEngine:
         self.show_plan_store = ShowPlanStore(
             self._plan_output_path(), music_root=music_dir, cache_root=cache_dir,
             max_items=int(self.cfg.get("show_plan_restore_max_items", 1000) or 1000),
-            max_age_hours=float(self.cfg.get("show_plan_restore_max_age_hours", 168) or 168),
+            max_age_hours=float(self.cfg.get("show_plan_restore_max_age_hours", 168)),
         )
         changed_keys = {k for k in updates.keys() if before_cfg.get(k) != self.cfg.get(k)}
-        # Клиенты зависят от актуального cfg; пересоздаём helper'ы.
-        # TTS/OmniVoice пересоздаём только когда голосовые настройки реально изменились,
-        # а не просто прилетели неизменными из формы.
-        tts_affecting = {
-            "tts_backend", "omnivoice_python", "omnivoice_model", "omnivoice_device", "omnivoice_mode",
-            "omnivoice_steps", "omnivoice_speed", "omnivoice_ref_audio", "omnivoice_ref_text", "omnivoice_instruct",
-            "omnivoice_persistent_worker", "omnivoice_prewarm_on_radio_start", "omnivoice_normalize_ru", "omnivoice_pronunciation_file",
-            "qwen3_tts_python", "qwen3_tts_model_id", "qwen3_tts_device_map", "qwen3_tts_dtype",
-            "piper_exe", "piper_python", "piper_voice", "piper_model", "sapi_voice_contains", "f5_tts_python",
+        # Reference audio, rendering options and host edits are per-job inputs.
+        worker_settings = {
+            "tts_backend", "omnivoice_python", "omnivoice_model", "omnivoice_device", "omnivoice_persistent_worker",
+            "omnivoice_hf_home", "omnivoice_hf_hub_cache", "omnivoice_hf_xet_cache", "omnivoice_torch_home",
+            "ffmpeg_path",
         }
         self.lm = LMStudioClient(self.cfg)
         self.entertainment_agent = EntertainmentAgent(self.cfg, self.lm)
@@ -3311,16 +3277,10 @@ class RadioEngine:
                 self.reserved_next_track = None
                 self.previous_track = None
             self.refresh_tracks()
-        if old_cache_dir != self.cache_dir or any(k in changed_keys for k in tts_affecting):
-            try:
-                self.tts.close()
-            except Exception:
-                pass
+        if old_cache_dir != self.cache_dir or changed_keys & worker_settings:
+            self.voice_service.stop()
             self.tts = TTS(self.cfg)
-            self._sync_tts_cache_protection()
-            with self.tts_service_lock:
-                self.tts_service_status = "not_initialized"
-                self.tts_service_error = ""
+            self.voice_service = VoiceService(self.tts)
         else:
             self.tts.cfg = self.cfg
         self.track_profiles = load_track_profiles(self.cfg) if self.cfg.get("track_profiles_enabled", True) else {}
@@ -3351,8 +3311,15 @@ class RadioEngine:
             "entertainment_daily_cache_dir", "entertainment_pack_max_items", "entertainment_integration_mode",
             "riddle_options_count", "guest_enabled", "guest_in_planned", "guest_generate_before_radio",
         }
-        if any(k in changed_keys for k in plan_affecting):
-            self.clear_show_plan(reason="план сброшен: изменились параметры, влияющие на программу")
+        plan_affecting.update({
+            "omnivoice_model", "omnivoice_steps", "omnivoice_speed", "omnivoice_instruct", "omnivoice_ref_audio",
+            "omnivoice_ref_text", "omnivoice_pronunciation_file", "guest_voice_mode", "guest_ref_audio", "guest_ref_text",
+        })
+        if changed_keys & plan_affecting:
+            self.clear_show_plan(
+                reason="план сброшен: изменились параметры, влияющие на программу",
+                clear_saved="show_plan_output_file" not in changed_keys,
+            )
             self.entertainment_pack = {}
             self.entertainment_pack_date = ""
             with self.news_lock:
@@ -3375,6 +3342,7 @@ class RadioEngine:
             plan_cancel_requested = getattr(self, "_plan_cancel_requested_generation", None) is not None
             plan_progress = dict(self.show_plan_progress)
             plan_generation_seconds = self.show_plan_last_generation_sec
+        running, starting = self.is_running(), self.is_starting()
         with self.state_lock:
             snap = {
                 "app_version": APP_VERSION,
@@ -3392,6 +3360,7 @@ class RadioEngine:
                 "played_since_dj": self.played_since_dj,
                 "next_dj_after": self.next_dj_after,
                 "show_plan_status": plan_status,
+                "generated_cleanup": dict(self.generated_cleanup),
                 "show_plan_enabled": bool(self.cfg.get("show_plan_enabled", False)),
                 "air_mode": "Плановый" if bool(self.cfg.get("show_plan_enabled", False)) else "Live",
                 # Public indices are one-based and describe the currently
@@ -3417,8 +3386,8 @@ class RadioEngine:
                 "show_plan_preview": self._show_plan_preview(
                     plan_items, plan_active_index, stale_audio_ids
                 ),
-                "radio_running": self.is_running(),
-                "radio_starting": self.is_starting(),
+                "radio_running": running,
+                "radio_starting": starting,
             }
         with self.news_lock:
             raw_news_pack = dict(self.news_pack)
@@ -3487,113 +3456,14 @@ class RadioEngine:
         return snap
 
     def _tts_runtime_status(self) -> Dict[str, Any]:
-        """Small machine-readable readiness signal; never expose voice details."""
-        backend = str(self.cfg.get("tts_backend") or "").strip().lower()
-        if backend in {"", "none", "off", "disabled"}:
-            return {"tts_backend": backend or "none", "tts_ready": False, "tts_status": "disabled"}
-        worker_attr = None
-        persistent = False
-        if backend in {"omnivoice", "omnivoice_tts", "omni", "omni_voice"}:
-            worker_attr = "omnivoice_worker"
-            persistent = bool(self.cfg.get("omnivoice_persistent_worker", True))
-        elif backend in {"qwen3", "qwen3_tts", "qwen"}:
-            worker_attr = "qwen3_worker"
-            persistent = bool(self.cfg.get("qwen3_tts_persistent_worker", True))
-        if not persistent:
-            status_fn = getattr(self.tts, "runtime_status", None)
-            if callable(status_fn):
-                status = status_fn()
-                if isinstance(status, dict):
-                    return dict(status)
-            return {"tts_backend": backend, "tts_ready": True, "tts_status": "on_demand"}
-        worker = getattr(self.tts, worker_attr, None) if worker_attr else None
-        proc = getattr(worker, "proc", None) if worker is not None else None
-        if proc is not None and proc.poll() is None:
-            return {"tts_backend": backend, "tts_ready": True, "tts_status": "ready"}
-        service_lock = getattr(self, "tts_service_lock", None)
-        if service_lock is None:
-            service_status = "not_initialized"
-            service_error = ""
-        else:
-            with service_lock:
-                service_status = getattr(self, "tts_service_status", "not_initialized")
-                service_error = getattr(self, "tts_service_error", "")
-        if service_status in {"starting", "stopping", "stopped", "error"}:
-            return {
-                "tts_backend": backend,
-                "tts_ready": False,
-                "tts_status": service_status,
-                "tts_error": service_error,
-            }
-        result = {"tts_backend": backend, "tts_ready": False, "tts_status": "not_initialized" if worker is None else "unavailable"}
-        if service_error:
-            result["tts_error"] = service_error
-        return result
+        return self.voice_service.status()
 
     def start_omnivoice_service_async(self) -> tuple[bool, str]:
-        """Start the persistent OmniVoice worker without starting the radio."""
-        backend = str(self.cfg.get("tts_backend") or "").strip().lower()
-        if backend not in {"omnivoice", "omnivoice_tts", "omni", "omni_voice"}:
-            return False, "Сначала выберите OmniVoice как движок озвучки и сохраните настройки."
-        if not bool(self.cfg.get("omnivoice_persistent_worker", True)):
-            return False, "Включите «Держать OmniVoice в фоне» и сохраните настройки."
-        with self.tts_service_lock:
-            if self.tts_service_thread and self.tts_service_thread.is_alive():
-                return False, "OmniVoice уже запускается."
-            runtime = self._tts_runtime_status()
-            if runtime.get("tts_ready"):
-                self.tts_service_status = "ready"
-                return False, "OmniVoice уже запущен."
-            self.tts_service_cancel_event.clear()
-            self.tts_service_status = "starting"
-            self.tts_service_error = ""
-
-            def run() -> None:
-                ok = False
-                error = ""
-                try:
-                    ok = bool(self.tts.start_omnivoice_worker(self.cfg.get("hosts") or []))
-                    if not ok:
-                        error = "OmniVoice не загрузился. Проверьте окружение, путь к Python и журнал приложения."
-                except Exception as exc:
-                    error = str(exc)
-                    log(f"OmniVoice panel start failed: {exc}")
-                # ``stop_omnivoice_service`` may have run while model loading
-                # was still in progress, before ``omnivoice_worker`` existed.
-                # Tear down a worker that appeared after that stop request and
-                # never publish a misleading ready state.
-                if self.tts_service_cancel_event.is_set():
-                    try:
-                        self.tts.stop_omnivoice_worker()
-                    except Exception as exc:
-                        log(f"OmniVoice late-stop failed: {exc}")
-                    with self.tts_service_lock:
-                        self.tts_service_status = "stopped"
-                        self.tts_service_error = ""
-                    return
-                with self.tts_service_lock:
-                    if self.tts_service_status != "stopping":
-                        self.tts_service_status = "ready" if ok else "error"
-                        self.tts_service_error = "" if ok else error
-
-            self.tts_service_thread = threading.Thread(target=run, name="omnivoice-panel-start", daemon=True)
-            self.tts_service_thread.start()
-        return True, "OmniVoice загружается в фоне."
+        with self.config_lock:
+            return self.voice_service.start()
 
     def stop_omnivoice_service(self) -> tuple[bool, str]:
-        """Stop/cancel OmniVoice while leaving the radio process itself intact."""
-        with self.tts_service_lock:
-            self.tts_service_cancel_event.set()
-            self.tts_service_status = "stopping"
-            self.tts_service_error = ""
-            worker = self.tts.omnivoice_worker
-            if worker is not None:
-                worker.stop_requested.set()
-        stopped = self.tts.stop_omnivoice_worker()
-        with self.tts_service_lock:
-            self.tts_service_status = "stopped"
-            self.tts_service_error = ""
-        return stopped, "OmniVoice остановлен." if stopped else "OmniVoice уже был остановлен."
+        return self.voice_service.stop()
 
     def _show_plan_preview(
         self, items: List[PlannedItem], active_index: int, stale_audio_ids: set[int]

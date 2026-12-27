@@ -1,0 +1,6 @@
+# Tested with torch and torchaudio 2.8.0+cu128. See scripts/omnivoice/install_omnivoice_windows.bat.
+omnivoice==0.1.5
+transformers==5.8.1
+huggingface_hub==1.15.0
+hf_xet==1.5.0
+soundfile==0.13.1

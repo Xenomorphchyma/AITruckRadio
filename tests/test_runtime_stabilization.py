@@ -58,13 +58,15 @@ class RuntimeStabilizationTests(unittest.TestCase):
         self.assertIn("отменяю", engine.show_plan_status)
         self.assertIn("останавливаю", engine.show_plan_progress["detail"])
 
-    def test_complete_cache_signature_changes_for_unlisted_voice_option(self):
+    def test_cache_signature_ignores_unrelated_options_but_tracks_steps(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = {"cache_dir": tmp, "bitrate_kbps": 128, "ffmpeg_path": "ffmpeg"}
             tts = TTS(cfg)
             first = tts._cache_signature("omnivoice", "Host", {"omnivoice_steps": 16, "new_voice_timbre": "a"})
             second = tts._cache_signature("omnivoice", "Host", {"omnivoice_steps": 16, "new_voice_timbre": "b"})
-            self.assertNotEqual(first, second)
+            self.assertEqual(first, second)
+            changed = tts._cache_signature("omnivoice", "Host", {"omnivoice_steps": 20})
+            self.assertNotEqual(first, changed)
 
     def test_dialogue_files_are_in_bounded_cache_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,6 +7,52 @@ import re
 import traceback
 
 VERSION = '0.4.8-render'
+DEFAULT_MODEL = 'k2-fsa/OmniVoice'
+
+
+def resolve_omnivoice_model(model: str, hub_cache: Path) -> str:
+    """Prefer the complete local main snapshot. Keep custom paths and IDs verbatim."""
+    if model != DEFAULT_MODEL or Path(model).is_dir():
+        return model
+    repo = hub_cache / 'models--k2-fsa--OmniVoice'
+    try:
+        revision = (repo / 'refs' / 'main').read_text(encoding='ascii').strip()
+        if not re.fullmatch(r'[0-9a-f]{40}', revision):
+            return model
+        snapshot = repo / 'snapshots' / revision
+        required = (
+            'config.json', 'model.safetensors', 'tokenizer.json', 'tokenizer_config.json',
+            'audio_tokenizer/config.json', 'audio_tokenizer/model.safetensors',
+            'audio_tokenizer/preprocessor_config.json',
+        )
+        if all(path.is_file() and path.stat().st_size > 0 for path in (snapshot / name for name in required)):
+            return str(snapshot.resolve())
+    except (OSError, UnicodeError):
+        pass
+    return model
+
+
+def ensure_omnivoice_model(model: str, hub_cache: Path) -> str:
+    """Resolve locally first. Bootstrap a new cache without moving an existing main."""
+    local = resolve_omnivoice_model(model, hub_cache)
+    if local != DEFAULT_MODEL or Path(local).is_dir():
+        return local
+
+    from huggingface_hub import snapshot_download
+
+    snapshot = Path(snapshot_download(
+        DEFAULT_MODEL,
+        revision='c5fdb5ccb189668d56333f77ba2629f4cd7535f4',  # pragma: allowlist secret (public Hugging Face revision)
+        cache_dir=hub_cache,
+    ))
+    main = hub_cache / 'models--k2-fsa--OmniVoice' / 'refs' / 'main'
+    main.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with main.open('x', encoding='ascii') as ref:
+            ref.write(snapshot.name)
+    except FileExistsError:
+        pass
+    return str(snapshot)
 
 
 VALID_EN_INSTRUCT = {
@@ -179,10 +225,7 @@ def append_tail_silence(audio, sample_rate: int, ms: int):
         arr = audio
         if isinstance(arr, list):
             arr = np.asarray(arr)
-        if getattr(arr, 'ndim', 1) == 1:
-            pad = np.zeros(int(sample_rate * ms / 1000), dtype=arr.dtype)
-        else:
-            pad = np.zeros((int(sample_rate * ms / 1000), arr.shape[1]), dtype=arr.dtype)
+        pad = np.zeros((int(sample_rate * ms / 1000), *arr.shape[1:]), dtype=arr.dtype)
         return np.concatenate([arr, pad], axis=0)
     except Exception:
         return audio
@@ -191,7 +234,7 @@ def append_tail_silence(audio, sample_rate: int, ms: int):
 def main() -> int:
     ap = argparse.ArgumentParser(description='Small OmniVoice test runner for AI Truck Radio')
     ap.add_argument('--mode', choices=['design', 'clone', 'auto'], default='clone')
-    ap.add_argument('--model', default='k2-fsa/OmniVoice')
+    ap.add_argument('--model', default=DEFAULT_MODEL)
     ap.add_argument('--text', default=None)
     ap.add_argument('--text-file', default=None)
     ap.add_argument('--output', required=True)
@@ -216,6 +259,8 @@ def main() -> int:
     os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')
     os.environ.setdefault('PYTHONUTF8', '1')
     apply_ffmpeg_path(root)
+    if args.mode == 'auto':
+        args.mode = 'clone' if args.ref_audio else 'design'
 
     text = str(args.text if args.text is not None else read_text(args.text_file, required=True) or "")
     pronunciation_file = Path(args.pronunciation_file) if args.pronunciation_file else (root / 'prompts' / 'pronunciation_ru.tsv')
@@ -253,6 +298,7 @@ def main() -> int:
         print('[OmniVoice] instruct:', instruct[:160].replace('\n', ' '))
 
     try:
+        args.model = ensure_omnivoice_model(args.model, Path(os.environ['HF_HUB_CACHE']))
         model = OmniVoice.from_pretrained(args.model, device_map=device_map, dtype=dtype)
         if model is None:
             raise RuntimeError('OmniVoice.from_pretrained returned None')

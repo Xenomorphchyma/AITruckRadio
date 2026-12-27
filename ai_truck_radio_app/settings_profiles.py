@@ -19,7 +19,7 @@ BUILTIN_PROFILE_NAME = "По умолчанию"
 _PROFILE_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _INVALID_NAME_RE = re.compile(r"[\x00-\x1f<>:\"/\\|?*]")
 _SENSITIVE_PARTS = ("password", "secret", "token", "credential", "api_key")
-_LOCAL_PATH_SUFFIXES = (
+_EXCLUDED_SUFFIXES = (
     "_dir",
     "_file",
     "_path",
@@ -27,6 +27,7 @@ _LOCAL_PATH_SUFFIXES = (
     "_home",
     "_cache",
     "_exe",
+    "_profile_version",
 )
 _EXCLUDED_KEYS = {
     "host",
@@ -40,9 +41,6 @@ _EXCLUDED_KEYS = {
     "omnivoice_ref_text",
     "guest_ref_audio",
     "guest_ref_text",
-    "f5_tts_ref_audio",
-    "f5_tts_ref_text",
-    "f5_tts_model_cfg",
     "piper_model",
 }
 
@@ -66,9 +64,11 @@ def _is_safe_profile_key(key: str, default: Any) -> bool:
     lowered = key.casefold()
     if key in _EXCLUDED_KEYS:
         return False
-    if any(part in lowered for part in _SENSITIVE_PARTS):
+    # A numeric generation limit such as lm_max_tokens is not an access token.
+    checked = lowered.removesuffix("_max_tokens") if type(default) is int else lowered
+    if any(part in checked for part in _SENSITIVE_PARTS):
         return False
-    if lowered.endswith(_LOCAL_PATH_SUFFIXES):
+    if lowered.endswith(_EXCLUDED_SUFFIXES):
         return False
     if "ref_audio" in lowered or "ref_text" in lowered or "ckpt" in lowered or "vocab" in lowered:
         return False

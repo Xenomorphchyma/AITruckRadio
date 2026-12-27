@@ -26,14 +26,18 @@ import os
 import signal
 import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict
 
 from ai_truck_radio_app.engine import RadioEngine
-from ai_truck_radio_app.server import make_handler, make_stream_url
+from ai_truck_radio_app.server import make_ets2_line, make_handler, make_stream_url
 from ai_truck_radio_app.config import (
     APP_NAME,
     APP_VERSION,
     BASE_DIR,
+    CONFIG_PATH,
+    DEFAULT_CONFIG,
+    save_json,
     executable_exists,
     find_ffprobe,
     load_config,
@@ -116,30 +120,45 @@ def ensure_data_files() -> None:
         )
 
 
+def load_station_config(path: Path, cache: Path | None = None) -> Dict[str, Any]:
+    """Keep test launches and any settings saved from their panel off the live paths."""
+    path = path.resolve()
+    if cache is not None and path == CONFIG_PATH.resolve():
+        raise ValueError("Для --cache-dir укажите отдельный --config, чтобы сохранить рабочие настройки.")
+    cfg = load_config(path)
+    if cache is not None:
+        cache = cache.resolve()
+        cfg["cache_dir"] = str(cache)
+        for key, default in DEFAULT_CONFIG.items():
+            if isinstance(default, str) and default.startswith("cache/"):
+                cfg[key] = str(cache / default.removeprefix("cache/"))
+        save_json(path, cfg)
+    return cfg
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AI Truck Radio")
-    parser.add_argument("--no-pregen", action="store_true", help="не создавать вставки ведущего на старте")
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="отдельный файл настроек радиостанции")
+    parser.add_argument("--cache-dir", type=Path, help="каталог кэша и планов для отдельной конфигурации")
+    parser.add_argument("--no-pregen", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--print-stream-url", action="store_true", help="только вывести адрес локального MP3-стрима")
     parser.add_argument("--print-ets2-line", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    cfg = load_config()
+    try:
+        cfg = load_station_config(args.config, args.cache_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.print_stream_url or args.print_ets2_line:
+        print(make_ets2_line(cfg) if args.print_ets2_line else make_stream_url(cfg))
+        return 0
+
     rel_path(cfg, "music_dir").mkdir(parents=True, exist_ok=True)
     rel_path(cfg, "cache_dir").mkdir(parents=True, exist_ok=True)
     ensure_data_files()
 
-    if args.print_stream_url or args.print_ets2_line:
-        print(make_stream_url(cfg))
-        return 0
-
-    engine = RadioEngine(cfg)
+    engine = RadioEngine(cfg, config_path=args.config.resolve())
     print_startup_help(cfg, engine)
-
-    if not args.no_pregen:
-        try:
-            engine.pre_generate()
-        except Exception as e:
-            log(f"Предгенерация пропущена из-за ошибки: {e}")
 
     server = ThreadingHTTPServer((str(cfg["host"]), int(cfg["port"])), make_handler(engine, cfg, start_hotkey_thread))
     should_stop = threading.Event()

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
+from ai_truck_radio_app.news_history import fingerprint
 from ai_truck_radio_app.text_processing import parse_dialogue_segments
 from ai_truck_radio_app.tracks import PlannedItem
 
@@ -14,6 +15,30 @@ class ShowPlanEditor:
     class only performs bounded view generation and deterministic list edits so
     those behaviors can be tested without starting the radio runtime.
     """
+
+    @staticmethod
+    def unused_reservations(
+        discarded: List[PlannedItem], retained: List[PlannedItem]
+    ) -> tuple[List[str], List[Dict[str, Any]]]:
+        """A duplicated block shares its reservation until its last copy goes."""
+        keys = {key for item in discarded for key in item.history_keys}
+        news = {fingerprint(entry): entry for item in discarded for entry in item.news_items}
+        for item in retained:
+            keys.difference_update(item.history_keys)
+            for entry in item.news_items:
+                news.pop(fingerprint(entry), None)
+        return sorted(keys), list(news.values())
+
+    @staticmethod
+    def remove_aired_reservations(aired: PlannedItem, remaining: List[PlannedItem]) -> None:
+        """A later edit of a duplicate must never revert aired content."""
+        keys = set(aired.history_keys)
+        news = {fingerprint(entry) for entry in aired.news_items}
+        if not keys and not news:
+            return
+        for item in remaining:
+            item.history_keys = [key for key in item.history_keys if key not in keys]
+            item.news_items = [entry for entry in item.news_items if fingerprint(entry) not in news]
 
     @staticmethod
     def preview(

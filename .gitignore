@@ -31,11 +31,22 @@ cache/tmp/
 cache/spoken/
 cache/show_plans/
 cache/test_*
-*.broken.json
+*.broken*.json
+*.pre-migration*.json
+*.profiles.json
 
 # Local user config
 config.json
 settings_profiles.json
+config.*.json
+!config.example.json
+.env
+.env.*
+!.env.example
+*.log
+/long_run_report*.md
+/docs/stabilization_report.md
+/secrets-scan.json
 
 # User media and large local assets
 music/*

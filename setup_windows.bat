@@ -7,7 +7,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [AI Truck Radio] Creating local Python venv in this folder...
+echo [AI Truck Radio] Checking the local Python environment...
 
 if not exist ".venv\Scripts\python.exe" (
     where py >nul 2>nul
@@ -31,28 +31,14 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-".venv\Scripts\python.exe" -m pip install --upgrade pip
-if errorlevel 1 (
-    echo [ERROR] Failed to update pip in .venv.
-    pause
-    exit /b 1
-)
 if exist "requirements.txt" (
-    ".venv\Scripts\python.exe" -m pip install -r "requirements.txt"
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --no-cache-dir -r "requirements.txt"
     if errorlevel 1 (
         echo [ERROR] Failed to install requirements.txt.
         pause
         exit /b 1
     )
 )
-if exist "requirements-optional-asr.txt" (
-    echo [AI Truck Radio] Installing lightweight reference-audio transcription...
-    ".venv\Scripts\python.exe" -m pip install -r "requirements-optional-asr.txt"
-    if errorlevel 1 (
-        echo [WARNING] Reference ASR was not installed. The radio will work, but automatic transcript checks will be unavailable.
-    )
-)
-
 echo.
 echo Done. Put your music into the music folder, then run run_radio.bat
 echo.

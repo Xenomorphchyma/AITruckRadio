@@ -11,7 +11,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ai_truck_radio_app.config import load_config  # noqa: E402
+from ai_truck_radio_app.config import CONFIG_PATH, normalize_config  # noqa: E402
 from ai_truck_radio_app.ref_voice import (  # noqa: E402
     compare_reference_transcripts,
     transcribe_reference_audio,
@@ -31,8 +31,8 @@ def main() -> int:
     parser.add_argument("audio", nargs="*", type=Path)
     args = parser.parse_args()
 
-    audio_files = args.audio or sorted((ROOT / "references").glob("*_ref.wav"))
-    base_cfg = load_config()
+    audio_files = args.audio or sorted((ROOT / "references").glob("*_ref*.wav"))
+    base_cfg = normalize_config(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {})
     results: list[dict[str, Any]] = []
     for model_name in args.models:
         for raw_audio in audio_files:
