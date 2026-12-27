@@ -973,7 +973,7 @@ web_meta: {web_text}
 
 
 def main() -> int:
-    cfg = load_json(ROOT/'config.json', load_json(ROOT/'config.example.json', {}))
+    cfg = load_json(Path(os.environ.get('AI_TRUCK_RADIO_CONFIG') or ROOT/'config.json'), load_json(ROOT/'config.example.json', {}))
     music_dir = Path(str(cfg.get('music_dir','music')))
     if not music_dir.is_absolute():
         music_dir = ROOT / music_dir

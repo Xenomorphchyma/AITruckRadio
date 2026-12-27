@@ -1,3 +1,2 @@
-# MVP работает на стандартной библиотеке Python.
-# Тут намеренно пусто, чтобы не засирать Windows.
-# Позже для нейро-голоса можно добавить piper-tts или отдельный portable Piper.
+# Основное приложение использует стандартную библиотеку Python и внешний FFmpeg.
+# Для отдельного окружения OmniVoice см. scripts/omnivoice/install_omnivoice_windows.bat.

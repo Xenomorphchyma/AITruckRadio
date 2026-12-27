@@ -39,6 +39,8 @@ class PreparedDJ:
     created_ts: float
     history_keys: List[str] = field(default_factory=list)
     news_items: List[Dict[str, Any]] = field(default_factory=list)
+    includes_greeting: bool = False
+    includes_time: bool = False
 
 
 @dataclass

@@ -389,7 +389,6 @@ button:disabled { cursor: not-allowed; opacity: 0.48; }
 .setting { position: relative; display: flex; flex-direction: column; gap: 7px; min-width: 0; color: var(--ink-2); }
 .setting.wide, .setting:has(textarea) { grid-column: 1 / -1; }
 .setting-title { display: flex; align-items: center; gap: 7px; min-height: 20px; font-size: 12px; font-weight: 610; }
-.tip { display: inline-grid; place-items: center; width: 18px; height: 18px; color: var(--muted); border: 1px solid var(--line-strong); border-radius: 50%; font-size: 11px; cursor: help; }
 .setting input:not([type="checkbox"]):not([type="file"]), .setting select, .setting textarea, .voice-upload-grid input, .voice-upload-grid select, .voice-upload-grid textarea {
   width: 100%; min-height: 42px; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); transition: border-color 150ms ease, box-shadow 150ms ease;
 }
@@ -490,6 +489,8 @@ button:disabled { cursor: not-allowed; opacity: 0.48; }
 .maintenance-row { display: flex; align-items: center; justify-content: space-between; gap: 22px; min-height: 100px; padding: 18px 4px; border-bottom: 1px solid var(--line); }
 .maintenance-row h2 { margin: 0 0 4px; font-size: 16px; }
 .maintenance-row p { max-width: 640px; margin: 0; color: var(--muted); }
+#generatedCleanupStatus { margin-top: 8px; color: var(--ink-2); font-weight: 550; }
+#generatedCleanupStatus[data-state="error"] { color: var(--danger); }
 .empty-copy { margin: 12px 0; color: var(--muted); font-size: 13px; }
 
 .voice-service-card { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; align-items: center; gap: 14px; margin-bottom: 18px; padding: 16px 18px; border: 1px solid var(--line-strong); border-radius: 11px; background: linear-gradient(135deg, #fff 0%, #f7faff 100%); }
@@ -596,12 +597,6 @@ button:disabled { cursor: not-allowed; opacity: 0.48; }
 .host-card-head input[type="checkbox"]:checked, .host-option input[type="checkbox"]:checked, .voice-upload-grid input[type="checkbox"]:checked { border-color: var(--blue); background: var(--blue); }
 .host-card-head input[type="checkbox"]:checked::after, .host-option input[type="checkbox"]:checked::after, .voice-upload-grid input[type="checkbox"]:checked::after { transform: translateX(18px); }
 .host-card-head input[type="checkbox"]:focus-visible, .host-option input[type="checkbox"]:focus-visible, .voice-upload-grid input[type="checkbox"]:focus-visible { outline: none; box-shadow: var(--focus); }
-.voice-upload-grid label:not(.reference-auto-toggle):has(input[type="checkbox"]) > span { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
-.voice-upload-grid .reference-auto-toggle { display: flex; grid-column: 1 / -1; align-items: center; justify-content: space-between; flex-direction: row; gap: 18px; min-height: 62px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); cursor: pointer; }
-.voice-upload-grid .reference-auto-toggle > input { position: absolute; width: 1px; height: 1px; flex: 0 0 auto; margin: 0; opacity: 0; appearance: none; }
-.voice-upload-grid .reference-auto-toggle > input::after { content: none; }
-.voice-upload-grid .reference-auto-toggle .check-copy { display: flex; flex: 1 1 auto; min-width: 0; padding: 0; }
-.voice-upload-grid .reference-auto-toggle .switch-ui { position: relative; flex: 0 0 42px; }
 
 .hosts-editor { display: flex; flex-direction: column; gap: 14px; }
 .host-card { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 1px 2px rgba(16,24,40,.03); }

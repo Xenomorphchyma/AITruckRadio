@@ -15,7 +15,13 @@ if not exist ".venv_omnivoice\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv_omnivoice\Scripts\python.exe" -m pip install -U huggingface_hub hf_xet
+".venv_omnivoice\Scripts\python.exe" -B -c "import huggingface_hub, hf_xet"
+if not errorlevel 1 (
+  echo [OK] Hugging Face acceleration is installed. No package changes needed.
+  pause
+  exit /b 0
+)
+".venv_omnivoice\Scripts\python.exe" -m pip install --no-cache-dir huggingface_hub==1.15.0 hf_xet==1.5.0
 if errorlevel 1 (
   echo [ERROR] Hugging Face acceleration packages were not installed.
   pause

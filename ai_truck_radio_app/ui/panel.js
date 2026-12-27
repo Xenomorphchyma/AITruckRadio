@@ -16,7 +16,6 @@
   let refreshPending = false;
   let toastTimer = null;
   let confirmResolver = null;
-  let readinessWasRunning = Boolean(status.radio_running);
   let settingsProfiles = [];
   let newsRefreshPending = false;
   let newsUiError = '';
@@ -45,7 +44,6 @@
     '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
   })[char]);
   const normalizeText = (value) => String(value ?? '').trim().replace(/\s+/g, ' ');
-  const boolValue = (value) => ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
   const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
   const iconForKind = (kind) => kind === 'speech' ? 'mic' : (kind === 'jingle' ? 'volume-up' : 'music-note-beamed');
   const labelForKind = (kind) => kind === 'speech' ? 'Ведущий' : (kind === 'jingle' ? 'Джингл' : 'Музыка');
@@ -84,8 +82,8 @@
       {title: 'Переходы', icon: 'arrow-left-right', keys: ['fade_enabled','music_fade_out_sec','transition_silence_sec','speech_takeover_enabled','speech_takeover_sec','speech_takeover_min_track_sec','speech_takeover_only_if_prepared','speech_takeover_crossfade_enabled']},
       {title: 'Радио-обработка', icon: 'sliders', keys: ['speech_radio_processing_enabled','speech_compressor_enabled','speech_presence_eq_enabled','speech_loudnorm_enabled','speech_limiter_enabled']},
       {title: 'Джинглы и Station ID', icon: 'broadcast-pin', keys: ['jingle_enabled','jingle_chance_after_speech','station_id_enabled','station_id_dir','station_id_every_tracks','station_id_chance','station_id_volume','station_id_fallback_tts_enabled']},
-      {title: 'Reference ASR', icon: 'file-earmark-music', keys: ['reference_asr_enabled','reference_asr_backend','reference_asr_level','reference_asr_model','reference_asr_device','reference_asr_compute_type','reference_asr_cache_dir','reference_asr_language','reference_asr_beam_size','reference_asr_review_enabled','reference_asr_review_model','reference_asr_review_device','reference_asr_review_compute_type','reference_asr_keep_model_loaded']},
-      {title: 'Безопасность текста', icon: 'shield-check', keys: ['max_host_text_chars','tts_parse_validation_enabled','tts_parse_validation_min_ratio','host_should_use_stress_marks']},
+      {title: 'Распознавание записи', icon: 'file-earmark-music', keys: ['reference_asr_enabled','reference_asr_backend','reference_asr_level','reference_asr_device','reference_asr_compute_type','reference_asr_cache_dir','reference_asr_language','reference_asr_beam_size','reference_asr_keep_model_loaded']},
+      {title: 'Лимит текста', icon: 'shield-check', keys: ['max_host_text_chars']},
     ],
     lm: [
       {title: 'Генерация текста', icon: 'cpu', open: true, keys: ['lm_enabled','lm_model','lm_temperature','lm_max_tokens','lm_timeout_sec','lm_reasoning_effort','lm_append_no_think','lm_compact_host_prompt','lm_host_prompt_max_chars']},
@@ -128,7 +126,7 @@
   async function postForm(url, values = {}) {
     const body = new URLSearchParams();
     Object.entries(values).forEach(([key, value]) => {
-      if (value !== undefined && value !== null) body.set(key, typeof value === 'boolean' ? String(value) : String(value));
+      if (value !== undefined && value !== null) body.set(key, String(value));
     });
     return requestJson(url, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'}, body});
   }
@@ -216,13 +214,12 @@
       source.innerHTML = html[name] || '';
     });
     ['live','plan','music','fun','voice','lm','system','hosts'].forEach(groupSettings);
-    $$('.tip').forEach((tip) => {
-      tip.tabIndex = 0;
-      tip.setAttribute('role', 'note');
-      tip.setAttribute('aria-label', tip.title || 'Подсказка');
-    });
     $$('input[data-number="1"]').forEach((input) => {
-      input.setAttribute('aria-describedby', `${input.name}-number-hint`);
+      const hint = input.closest('.setting')?.querySelector('.setting-help');
+      if (hint) {
+        hint.id = `${input.name}-number-hint`;
+        input.setAttribute('aria-describedby', hint.id);
+      }
     });
   }
 
@@ -245,23 +242,28 @@
     $$('[data-number="1"]', form).forEach((input) => {
       input.closest('.setting')?.classList.remove('invalid');
       input.closest('.setting')?.querySelector('.field-error')?.remove();
+      if (input.disabled) return;
       const raw = String(input.value).trim().replace(',', '.');
       const value = Number(raw);
       const min = input.dataset.min === undefined ? -Infinity : Number(input.dataset.min);
       const max = input.dataset.max === undefined ? Infinity : Number(input.dataset.max);
-      if (!Number.isFinite(value) || value < min || value > max) {
+      if (!raw || !Number.isFinite(value) || value < min || value > max) {
         const setting = input.closest('.setting');
         setting?.classList.add('invalid');
         const error = document.createElement('span');
         error.className = 'field-error';
-        error.textContent = Number.isFinite(value) ? `Допустимо: ${min}…${max}` : 'Введите число';
+        error.textContent = raw && Number.isFinite(value) ? `Допустимо: ${min}…${max}` : 'Введите число';
         setting?.append(error);
         firstInvalid ||= input;
       } else {
         input.value = raw;
       }
     });
-    firstInvalid?.focus();
+    if (firstInvalid) {
+      const section = firstInvalid.closest('details');
+      if (section) section.open = true;
+      firstInvalid.focus();
+    }
     return !firstInvalid;
   }
 
@@ -275,21 +277,27 @@
     return values;
   }
 
-  function serializeHosts() {
-    const hidden = byId('hostsJson');
-    if (hidden) hidden.value = JSON.stringify(hostsData);
-  }
-
   async function saveSettings(form) {
     if (!validateForm(form)) {
       say('Проверьте выделенные значения.', 'error');
       return false;
     }
-    if (form.dataset.settingsForm === 'hosts') serializeHosts();
     const values = collectFormValues(form);
+    if (form.dataset.settingsForm === 'hosts') {
+      if (hostsData.some(({air_weight: weight = 1}) => !Number.isFinite(weight) || weight < 0 || weight > 100)) {
+        say('Вес ведущего должен быть числом от 0 до 100.', 'error');
+        return false;
+      }
+      values.hosts_json = JSON.stringify(hostsData);
+    }
     try {
       const result = await postForm('/api/save_config', values);
       Object.assign(cfg, result.updates || values);
+      if (result.updates?.hosts && values.hosts_json === JSON.stringify(hostsData)) {
+        hostsData = structuredClone(result.updates.hosts);
+        renderHosts();
+      }
+      if (form.dataset.settingsForm === 'voice') syncReferenceSettings();
       updateResetButtons();
       updateFormDirtyState(form);
       say('Настройки сохранены');
@@ -467,6 +475,7 @@
       const result = await postForm('/api/settings_profiles/apply', {id: selected.id});
       Object.assign(cfg, result.updates || {});
       Object.entries(result.updates || {}).forEach(([key, value]) => setFieldValue(key, value));
+      syncReferenceSettings();
       updateDependencies();
       updateResetButtons();
       updateAllFormDirtyStates();
@@ -491,8 +500,8 @@
     toggle(['track_profiles_research_mode','track_profiles_agent_max_queries','track_profiles_agent_search_results_per_query','track_profiles_agent_max_pages','track_profiles_agent_min_page_chars','track_profiles_agent_page_chars','track_profiles_agent_total_evidence_chars','track_profiles_agent_page_timeout_sec','track_profiles_agent_max_tokens','track_profiles_agent_temperature','track_profiles_agent_factcheck_enabled','track_profiles_agent_append_no_think','track_profiles_agent_structured_output','track_profiles_web_delay_sec'], enabled('track_profiles_web_lookup_enabled'));
     toggle(['speech_bed_volume'], value('speech_bed_mode') !== 'off');
     toggle(['speech_takeover_sec','speech_takeover_min_track_sec','speech_takeover_only_if_prepared','speech_takeover_crossfade_enabled'], enabled('speech_takeover_enabled'));
-    toggle(['reference_asr_backend','reference_asr_level','reference_asr_model','reference_asr_device','reference_asr_compute_type','reference_asr_cache_dir','reference_asr_language','reference_asr_beam_size','reference_asr_review_enabled','reference_asr_review_model','reference_asr_review_device','reference_asr_review_compute_type','reference_asr_keep_model_loaded'], enabled('reference_asr_enabled'));
-    toggle(['reference_asr_review_model','reference_asr_review_device','reference_asr_review_compute_type'], enabled('reference_asr_enabled') && enabled('reference_asr_review_enabled'));
+    toggle(['reference_asr_backend','reference_asr_level','reference_asr_device','reference_asr_cache_dir','reference_asr_language','reference_asr_keep_model_loaded'], enabled('reference_asr_enabled'));
+    toggle(['reference_asr_compute_type','reference_asr_beam_size'], enabled('reference_asr_enabled') && value('reference_asr_backend') === 'faster-whisper');
     toggle(['news_agent_generate_before_radio','news_agent_queries','news_agent_official_domains','news_agent_model','news_agent_factcheck_enabled','news_agent_min_independent_domains','news_agent_max_items'], enabled('news_enabled') && enabled('news_agent_enabled'));
     toggle(['show_plan_restore_max_age_hours'], enabled('show_plan_restore_on_start'));
     toggle(['lm_host_prompt_max_chars'], enabled('lm_compact_host_prompt'));
@@ -517,7 +526,7 @@
           <div class="host-main-grid">
             <label class="host-field"><span>Имя в эфире</span><input data-host-field="name" value="${escapeHtml(host.name || '')}"></label>
             <label class="host-field"><span>Псевдонимы</span><input data-host-field="aliases" value="${escapeHtml(Array.isArray(host.aliases) ? host.aliases.join(', ') : (host.aliases || ''))}"></label>
-            <label class="host-field"><span>Частота появления</span><input data-host-field="air_weight" inputmode="decimal" value="${escapeHtml(host.air_weight ?? 1)}"><small>1 — основной; 0,2 — редкий выход</small></label>
+            <label class="host-field"><span>Частота появления</span><input data-host-field="air_weight" inputmode="decimal" value="${escapeHtml(host.air_weight ?? 1)}"><small>1 — основной, 0,2 — редко, 0 — не участвует в случайном выборе</small></label>
           </div>
           <div class="host-options">
             <label class="host-option"><span><b>Вступление</b><small>Может открывать эфир</small></span><input type="checkbox" data-host-field="intro_enabled" ${host.intro_enabled !== false ? 'checked' : ''}></label>
@@ -537,8 +546,12 @@
         </div>
       </section>`).join('');
     const hostSelect = byId('referenceHostIndex');
-    if (hostSelect) hostSelect.innerHTML = hostsData.map((host, index) => `<option value="${index}">${escapeHtml(host.name || `Ведущий ${index + 1}`)}</option>`).join('');
-    serializeHosts();
+    if (hostSelect) {
+      const previous = hostSelect.value;
+      hostSelect.innerHTML = hostsData.map((host, index) => `<option value="${index}">${escapeHtml(host.name || `Ведущий ${index + 1}`)}</option>`).join('');
+      if (previous && hostsData[previous]) hostSelect.value = previous;
+    }
+    updateFormDirtyState(container.closest('form'));
   }
 
   function updateHostField(event) {
@@ -550,17 +563,17 @@
     const key = field.dataset.hostField;
     let value = field.type === 'checkbox' ? field.checked : field.value;
     if (key === 'aliases') value = String(value).split(',').map((item) => item.trim()).filter(Boolean);
-    if (key === 'air_weight' || key === 'omnivoice_speed') {
+    if (['air_weight', 'omnivoice_speed', 'omnivoice_steps'].includes(key) && String(value).trim()) {
       const numeric = Number(String(value).replace(',', '.'));
       value = Number.isFinite(numeric) ? numeric : value;
     }
-    if (key === 'omnivoice_steps') {
-      const numeric = Number.parseInt(value, 10);
-      value = Number.isFinite(numeric) ? numeric : value;
-    }
     hostsData[index][key] = value;
-    if (key === 'name') $('.host-card-title', card).textContent = value || `Ведущий ${index + 1}`;
-    serializeHosts();
+    if (key === 'name') {
+      const title = value || `Ведущий ${index + 1}`;
+      $('.host-card-title', card).textContent = title;
+      const option = byId('referenceHostIndex')?.options[index];
+      if (option) option.textContent = title;
+    }
   }
 
   function addHost() {
@@ -808,43 +821,49 @@
     return raw;
   }
 
-  function updateReadiness() {
-    const running = Boolean(status.radio_running || status.radio_starting);
-    const app = byId('appShell');
-    app?.classList.toggle('radio-running', running);
-    readinessWasRunning = running;
-    const musicLabel = `${Number(status.music_count || 0)} треков`;
-    setText('readyMusic', musicLabel);
-    setText('airReadyMusic', musicLabel);
-    const ffmpegReady = Boolean(status.ffmpeg_ok);
-    const ffprobeReady = Boolean(status.ffprobe_ok);
-    const ffmpegLabel = ffmpegReady && ffprobeReady ? 'готовы' : (!ffmpegReady && !ffprobeReady ? 'оба не найдены' : (!ffmpegReady ? 'FFmpeg не найден' : 'FFprobe не найден'));
-    setText('readyFfmpeg', ffmpegLabel);
-    setText('airReadyFfmpeg', ffmpegLabel);
-    const backend = String(status.tts_backend || cfg.tts_backend || 'none');
-    const voiceState = String(status.tts_status || '');
-    const voiceLabel = backend === 'none'
-      ? 'выключен'
-      : (status.tts_ready ? 'готов' : ({not_initialized: 'загрузится при старте', on_demand: 'по запросу', unavailable: 'недоступен'}[voiceState] || 'проверка'));
-    setText('readyVoice', voiceLabel);
-    setText('airReadyVoice', voiceLabel);
-    const planLabel = planItems().length ? 'готов' : (status.show_plan_enabled ? 'не готов' : 'Live');
-    setText('readyPlan', planLabel);
-    setText('airReadyPlan', planLabel);
-    const error = byId('readinessError');
-    if (error) {
-      const friendlyError = friendlyReadinessError(status.last_error);
-      error.hidden = !friendlyError;
-      error.textContent = friendlyError;
-    }
-    $$('.readiness-list li').forEach((row) => {
-      const value = $('b', row)?.textContent || '';
-      const ok = !/не |недоступен|выключен|0 трек/.test(value);
+  function voiceStatusLabel() {
+    if ((status.tts_backend || cfg.tts_backend || 'none') === 'none') return 'выключен';
+    if (status.tts_status === 'on_demand') return 'по запросу';
+    if (status.tts_ready) return 'готов';
+    return ({
+      not_initialized: 'ожидает старта', starting: 'загружается', stopping: 'останавливается',
+      stopped: 'остановлен', unavailable: 'недоступен', missing_model: 'нет модели',
+      missing_executable: 'нет программы', missing_helper: 'нет скрипта', unsupported: 'не поддерживается',
+    })[status.tts_status] || 'не готов';
+  }
+
+  function setReadiness(metric, label, ok) {
+    for (const prefix of ['ready', 'airReady']) {
+      const node = byId(prefix + metric);
+      const row = node?.closest('li');
+      if (!row) continue;
+      node.textContent = label;
       const icon = $('.bi', row);
       icon?.classList.toggle('bi-check-circle-fill', ok);
       icon?.classList.toggle('bi-exclamation-circle-fill', !ok);
       row.classList.toggle('not-ready', !ok);
-    });
+    }
+  }
+
+  function updateReadiness() {
+    const running = Boolean(status.radio_running || status.radio_starting);
+    const app = byId('appShell');
+    app?.classList.toggle('radio-running', running);
+    const count = Number(status.music_count || 0);
+    setReadiness('Music', `${count} треков`, count > 0);
+    const ffmpegReady = Boolean(status.ffmpeg_ok);
+    const ffprobeReady = Boolean(status.ffprobe_ok);
+    const ffmpegLabel = ffmpegReady && ffprobeReady ? 'готовы' : (!ffmpegReady && !ffprobeReady ? 'оба не найдены' : (!ffmpegReady ? 'FFmpeg не найден' : 'FFprobe не найден'));
+    setReadiness('Ffmpeg', ffmpegLabel, ffmpegReady && ffprobeReady);
+    setReadiness('Voice', voiceStatusLabel(), Boolean(status.tts_ready));
+    const hasPlan = planItems().length > 0;
+    setReadiness('Plan', hasPlan ? 'готов' : (status.show_plan_enabled ? 'не готов' : 'Live'), hasPlan || !status.show_plan_enabled);
+    const error = byId('readinessError');
+    if (error) {
+      const friendlyError = friendlyReadinessError(status.last_error || status.tts_error);
+      error.hidden = !friendlyError;
+      error.textContent = friendlyError;
+    }
     updateOmnivoiceServiceCard();
   }
 
@@ -854,31 +873,32 @@
     const backend = String(status.tts_backend || cfg.tts_backend || 'none').toLowerCase();
     const state = String(status.tts_status || 'not_initialized');
     const isOmni = backend.includes('omni');
-    const ready = isOmni && Boolean(status.tts_ready);
+    const onDemand = state === 'on_demand';
+    const ready = isOmni && !onDemand && Boolean(status.tts_ready);
     const busy = omnivoiceServicePending || ['starting', 'stopping'].includes(state);
     const labels = {
       ready: 'Готов к озвучке', starting: 'Загружается…', stopping: 'Останавливается…',
       stopped: 'Остановлен', error: 'Ошибка запуска', unavailable: 'Недоступен',
+      missing_executable: 'Нет Python', missing_helper: 'Нет скрипта',
       not_initialized: 'Остановлен', on_demand: 'Запускается по запросу', disabled: 'Выключен',
     };
     setText('omnivoiceServiceState', !isOmni ? 'Не выбран' : (labels[ready ? 'ready' : state] || 'Остановлен'));
-    const detail = !isOmni
-      ? 'Выберите OmniVoice в настройках ниже и сохраните изменения.'
-      : (state === 'error' && status.tts_error
-        ? friendlyReadinessError(status.tts_error)
-        : (ready ? 'Модель находится в памяти и готова озвучивать реплики без долгого первого запуска.'
-          : (state === 'starting' ? 'Первая загрузка модели может занять несколько минут.'
-            : 'Можно загрузить голосовой движок заранее, не включая эфир.')));
+    let detail = 'Можно загрузить голосовой движок заранее, не включая эфир.';
+    if (!isOmni) detail = 'Выберите OmniVoice в настройках ниже и сохраните изменения.';
+    else if (status.tts_error) detail = friendlyReadinessError(status.tts_error);
+    else if (onDemand) detail = 'Для предварительной загрузки включите «Держать OmniVoice в фоне».';
+    else if (ready) detail = 'Модель находится в памяти и готова озвучивать реплики.';
+    else if (state === 'starting') detail = 'Первая загрузка модели может занять несколько минут.';
     setText('omnivoiceServiceDetail', detail);
     card.dataset.state = ready ? 'ready' : state;
     const start = byId('startOmnivoiceBtn');
     const stop = byId('stopOmnivoiceBtn');
     if (start) {
       start.hidden = ready || state === 'starting' || state === 'stopping';
-      start.disabled = !isOmni || busy;
+      start.disabled = !isOmni || busy || onDemand || state.startsWith('missing_');
     }
     if (stop) {
-      stop.hidden = !(ready || state === 'starting' || state === 'error');
+      stop.hidden = !isOmni || !(ready || state === 'starting' || state === 'error');
       stop.disabled = state === 'stopping';
       const label = $('span', stop);
       if (label) label.textContent = state === 'starting' ? 'Отменить запуск' : 'Остановить';
@@ -1117,12 +1137,11 @@
   function updateStatusUi() {
     const running = Boolean(status.radio_running);
     const starting = Boolean(status.radio_starting);
+    updateCleanupStatus();
     setText('stationName', cfg.station_name || 'Волна FM');
     setText('musicCount', Number(status.music_count || 0));
     setText('ffmpegTop', status.ffmpeg_ok ? 'готов' : 'не найден');
-    const backend = String(status.tts_backend || cfg.tts_backend || 'none');
-    const voiceState = String(status.tts_status || '');
-    const voiceLabel = backend === 'none' ? 'выключен' : (status.tts_ready ? 'готов' : (voiceState === 'not_initialized' ? 'ожидает старта' : (voiceState === 'on_demand' ? 'по запросу' : 'не готов')));
+    const voiceLabel = voiceStatusLabel();
     setText('voiceTop', voiceLabel);
     const voiceMetric = $('.status-chip-voice');
     voiceMetric?.setAttribute('aria-label', `Голос: ${voiceLabel}`);
@@ -1308,10 +1327,29 @@
     });
   }
 
+  const cleanupExplanation = 'Если нет готового плана, радио удалит старые реплики и временные файлы озвучки. При наличии плана очистка будет пропущена.';
+
+  function updateCleanupStatus() {
+    const item = status.generated_cleanup || {};
+    const node = byId('generatedCleanupStatus');
+    if (!node) return;
+    const message = ({
+      pending: 'Подготовка к очистке…',
+      completed: `Очистка завершена. Удалено файлов: ${Number(item.files || 0)}.`,
+      disabled: 'Автоматическая очистка отключена.',
+      skipped: `Очистка пропущена. ${item.reason || ''}`,
+      error: `Ошибка очистки. ${item.reason || ''}`,
+    })[item.status] || '';
+    if (node.textContent !== message) node.textContent = message;
+    node.hidden = !message;
+    node.dataset.state = item.status || 'idle';
+    byId('clearGeneratedBtn').disabled = Boolean(status.radio_running || status.radio_starting || status.show_plan_generating);
+  }
+
   async function startRadio() {
     if (!(await confirmRuntimeDependencies('запуска эфира', {voice: true}))) return;
     const clean = Boolean(cfg.clean_generated_on_start);
-    if (clean && !(await confirmAction('Включить радио с очисткой?', 'Будут удалены только старые сгенерированные реплики и планы. Музыка и reference-голоса останутся.'))) return;
+    if (clean && !(await confirmAction('Включить радио с очисткой кэша?', cleanupExplanation))) return;
     say('Запускаю радио…');
     try { await postForm('/api/radio/start', {clean}); await refreshStatus(); say('Радио запускается'); }
     catch (error) { say(`Не удалось запустить: ${error.message}`, 'error'); }
@@ -1332,7 +1370,7 @@
 
   async function restartRadio() {
     const clean = Boolean(cfg.clean_generated_on_restart);
-    if (!(await confirmAction('Перезапустить радио?', clean ? 'Текущий эфир прервётся, временные генерации будут очищены.' : 'Текущий эфир прервётся и запустится заново.'))) return;
+    if (!(await confirmAction('Перезапустить радио?', clean ? `Текущий эфир прервётся. ${cleanupExplanation}` : 'Текущий эфир прервётся и запустится заново.'))) return;
     say('Перезапускаю радио…');
     try { await postForm('/api/radio/restart', {clean}); await refreshStatus(); say('Перезапуск начался'); }
     catch (error) { say(`Не удалось перезапустить: ${error.message}`, 'error'); }
@@ -1408,9 +1446,10 @@
   }
 
   async function clearGenerated() {
-    if (!(await confirmAction('Очистить кэш?', 'Будут удалены временные реплики, промежуточные файлы и подготовленные планы.'))) return;
-    try { const result = await postForm('/api/clear_generated'); say(`Удалено файлов: ${result.files || 0}`); await refreshStatus(); }
-    catch (error) { say(`Не удалось очистить кэш: ${error.message}`, 'error'); }
+    if (!(await confirmAction('Очистить кэш речи?', cleanupExplanation))) return;
+    try { const result = await postForm('/api/clear_generated'); say(`Удалено файлов: ${result.files || 0}`); }
+    catch (error) { say(`Очистка не завершена. ${error.message}`, 'error'); }
+    finally { await refreshStatus(); }
   }
 
   async function clearEntertainmentHistory() {
@@ -1622,44 +1661,72 @@
   }
 
   async function uploadReference() {
+    const button = byId('referenceUploadBtn');
+    if (button.disabled) return;
     const file = byId('referenceAudioFile')?.files?.[0];
     if (!file) { say('Выберите аудиофайл.', 'error'); return; }
+    const target = byId('referenceTargetType').value;
+    const index = Number(byId('referenceHostIndex').value);
+    const host = hostsData[index];
+    if (target === 'host' && (!host || cfg.hosts?.[index]?.name !== host.name)) {
+      say('Сохраните состав ведущих перед назначением голоса.', 'error');
+      return;
+    }
     const form = new FormData();
-    form.set('target_type', byId('referenceTargetType')?.value || 'host');
-    form.set('host_index', byId('referenceHostIndex')?.value || '0');
-    form.set('name', hostsData[Number(byId('referenceHostIndex')?.value || 0)]?.name || 'host');
+    form.set('target_type', target);
+    if (target === 'host') {
+      form.set('host_index', String(index));
+      form.set('name', host.name);
+    }
     const asrBackend = byId('referenceAsrBackend')?.value || 'faster-whisper';
     const asrLevel = byId('referenceAsrLevel')?.value || 'balanced';
+    const manualText = byId('referenceManualText').value.trim();
+    if (asrBackend === 'manual' && !manualText) {
+      say('Введите точную фразу из аудио.', 'error');
+      byId('referenceManualText').focus();
+      return;
+    }
     form.set('asr_backend', asrBackend);
     form.set('asr_level', asrLevel);
     form.set('auto_transcribe', String(asrBackend !== 'manual'));
-    form.set('manual_text', byId('referenceManualText')?.value || '');
+    form.set('manual_text', manualText);
     form.set('audio', file, file.name);
     const statusNode = byId('referenceUploadStatus');
+    button.disabled = true;
     if (statusNode) statusNode.textContent = 'Загрузка и обработка…';
     try {
       const result = await requestJson('/api/reference_voice/upload', {method: 'POST', body: form});
-      if (result.target_type === 'host' && hostsData[result.host_index]) {
-        hostsData[result.host_index].omnivoice_mode = 'clone';
-        hostsData[result.host_index].omnivoice_ref_audio = result.ref_audio || '';
-        hostsData[result.host_index].omnivoice_ref_text = result.ref_text || '';
+      if (result.target_type === 'host') {
+        const voice = {omnivoice_mode: 'clone', omnivoice_ref_audio: result.ref_audio, omnivoice_ref_text: result.ref_text};
+        Object.assign(cfg.hosts[result.host_index], voice);
+        Object.assign(host, voice);
         renderHosts();
       } else if (result.target_type === 'guest') {
-        setFieldValue('guest_voice_mode', 'reference');
-        setFieldValue('guest_ref_audio', result.ref_audio || '');
-        setFieldValue('guest_ref_text', result.ref_text || '');
+        const voice = {guest_voice_mode: 'reference', guest_ref_audio: result.ref_audio, guest_ref_text: result.ref_text_file};
+        Object.assign(cfg, voice);
+        Object.entries(voice).forEach(([key, value]) => setFieldValue(key, value));
       }
-      if (result.ref_text) byId('referenceManualText').value = result.ref_text;
-      const warning = String(result.asr_warning || '');
-      const message = result.asr_ok
-        ? (warning ? `Голос назначен; текст сохранён, но нужен контроль на слух: ${warning}` : 'Голос назначен, текст проверен распознаванием')
-        : `Голос назначен${result.asr_error ? `; ASR: ${result.asr_error}` : ''}`;
+      if (byId('referenceAudioFile').files[0] === file) byId('referenceManualText').value = result.ref_text;
+      const message = result.asr_warning
+        ? `Голос назначен. Проверьте текст на слух. ${result.asr_warning}`
+        : (result.asr_ok ? 'Голос назначен, текст проверен распознаванием.' : 'Голос назначен с вашей расшифровкой.');
       if (statusNode) statusNode.textContent = message;
-      say(message, result.asr_ok ? 'info' : (result.asr_error ? 'error' : 'info'));
+      say(message);
     } catch (error) {
       if (statusNode) statusNode.textContent = error.message;
-      say(`Не удалось загрузить reference: ${error.message}`, 'error');
+      say(`Не удалось назначить голос. ${error.message}`, 'error');
+    } finally {
+      button.disabled = false;
     }
+  }
+
+  function syncReferenceSettings() {
+    const backend = byId('referenceAsrBackend');
+    const enabled = cfg.reference_asr_enabled !== false;
+    backend.disabled = !enabled;
+    backend.value = enabled ? cfg.reference_asr_backend : 'manual';
+    byId('referenceAsrLevel').value = cfg.reference_asr_level;
+    updateReferenceAsrHint();
   }
 
   function updateReferenceAsrHint() {
@@ -1686,16 +1753,9 @@
     setText('referenceAsrHint', hints[backend]?.[level] || hints['faster-whisper'].balanced);
     const manual = backend === 'manual';
     if (byId('referenceAsrLevelWrap')) byId('referenceAsrLevelWrap').hidden = manual;
-    if (byId('referenceManualText')) byId('referenceManualText').required = manual;
-    const whisperOnlyKeys = [
-      'reference_asr_model',
-      'reference_asr_compute_type',
-      'reference_asr_beam_size',
-      'reference_asr_review_enabled',
-      'reference_asr_review_model',
-      'reference_asr_review_device',
-      'reference_asr_review_compute_type',
-    ];
+    byId('referenceManualText').setAttribute('aria-required', String(manual));
+    byId('referenceManualText').placeholder = manual ? 'Введите точную фразу из аудио.' : 'Необязательно. Распознаватель сверит текст с записью.';
+    const whisperOnlyKeys = ['reference_asr_compute_type', 'reference_asr_beam_size'];
     whisperOnlyKeys.forEach((key) => {
       const wrapper = document.querySelector(`[name="${CSS.escape(key)}"]`)?.closest('.setting, .setting-bool');
       if (wrapper) wrapper.hidden = settingsBackend !== 'faster-whisper';
@@ -1710,20 +1770,24 @@
       const loadedModels = Array.isArray(result.loaded_models) ? result.loaded_models : models;
       const reachable = result.reachable !== false;
       lmRuntime = {reachable, models, loadedModels};
-      ['lm_model','track_analyzer_model','entertainment_model'].forEach((key) => {
-        const field = document.querySelector(`[name="${key}"]`);
-        if (!field) return;
-        const current = field.value || cfg[key] || 'local-model';
-        const select = document.createElement('select');
-        [...field.attributes].forEach((attribute) => select.setAttribute(attribute.name, attribute.value));
-        [...new Set(['local-model', ...models, current])].forEach((model) => {
-          const option = document.createElement('option');
-          option.value = model;
-          option.textContent = model + (!models.includes(model) && model !== 'local-model' ? ' — не загружена' : '');
-          option.selected = model === current;
-          select.append(option);
-        });
-        field.replaceWith(select);
+      // Refresh suggestions only. A typed ID or a restored profile can refer
+      // to an unloaded model or an instance alias absent from the catalogue.
+      const keys = ['lm_model', 'track_analyzer_model', 'entertainment_model', 'news_agent_model'];
+      let suggestions = byId('lmModelSuggestions');
+      if (!suggestions) {
+        suggestions = document.createElement('datalist');
+        suggestions.id = 'lmModelSuggestions';
+        document.body.append(suggestions);
+      }
+      const ids = new Set(['local-model', ...loadedModels, ...models, ...keys.map((key) => cfg[key]).filter(Boolean)]);
+      suggestions.replaceChildren(...Array.from(ids, (id) => {
+        const option = document.createElement('option');
+        option.value = id;
+        option.label = id === 'local-model' ? 'Автовыбор' : (loadedModels.includes(id) ? 'Загружена' : 'Не загружена');
+        return option;
+      }));
+      keys.forEach((key) => {
+        document.querySelector(`input[name="${key}"]`)?.setAttribute('list', suggestions.id);
       });
       health.textContent = !reachable
         ? 'LM Studio не запущена или недоступна. Запустите сервер в LM Studio и повторите проверку.'
@@ -1840,7 +1904,15 @@
       const reset = event.target.closest('.reset-key');
       if (reset) {
         event.preventDefault();
-        try { const result = await postForm('/api/config/reset_key', {key: reset.dataset.key}); cfg[result.key] = result.value; setFieldValue(result.key, result.value); updateResetButtons(); updateAllFormDirtyStates(); say('Стандартное значение восстановлено'); }
+        try {
+          const result = await postForm('/api/config/reset_key', {key: reset.dataset.key});
+          cfg[result.key] = result.value;
+          setFieldValue(result.key, result.value);
+          if (result.key.startsWith('reference_asr_')) syncReferenceSettings();
+          updateResetButtons();
+          updateAllFormDirtyStates();
+          say('Стандартное значение восстановлено');
+        }
         catch (error) { say(`Не удалось сбросить: ${error.message}`, 'error'); }
       }
       const remove = event.target.closest('[data-remove-host]');
@@ -1890,9 +1962,7 @@
     byId('referenceAsrBackend')?.addEventListener('change', updateReferenceAsrHint);
     byId('referenceAsrLevel')?.addEventListener('change', updateReferenceAsrHint);
     document.querySelector('[name="reference_asr_backend"]')?.addEventListener('change', updateReferenceAsrHint);
-    if (byId('referenceAsrBackend') && ['faster-whisper','gigaam'].includes(String(cfg.reference_asr_backend || ''))) byId('referenceAsrBackend').value = cfg.reference_asr_backend;
-    if (byId('referenceAsrLevel') && ['fast','balanced','maximum'].includes(String(cfg.reference_asr_level || ''))) byId('referenceAsrLevel').value = cfg.reference_asr_level;
-    updateReferenceAsrHint();
+    syncReferenceSettings();
     byId('startOmnivoiceBtn')?.addEventListener('click', () => controlOmnivoice('start'));
     byId('stopOmnivoiceBtn')?.addEventListener('click', () => controlOmnivoice('stop'));
     [byId('radioToggleBtn'), byId('airPrimaryBtn')].filter(Boolean).forEach((button) => button.addEventListener('click', toggleRadio));

@@ -338,14 +338,15 @@ class LMStudioClient:
             message = str(exc).strip() or exc.__class__.__name__
             return {"reachable": False, "models": [], "catalog_models": [], "error": message[:500]}
 
-    def pick_model(self) -> str:
-        models = self.list_models()
-        wanted = str(self.cfg.get("lm_model") or "local-model")
-        if models:
-            if wanted == "local-model" or wanted not in models:
-                return models[0]
+    def pick_model(self, model: Optional[str] = None) -> str:
+        """Only the automatic setting may select another loaded model."""
+        wanted = str(model or self.cfg.get("lm_model") or "local-model").strip() or "local-model"
+        if wanted != "local-model":
+            # An explicit ID can be unloaded, an instance alias, or unavailable.
+            # Let the server load it or report its error to the caller.
             return wanted
-        return wanted
+        models = self.list_models()
+        return models[0] if models else wanted
 
     def _apply_reasoning_effort(self, payload: Dict[str, Any], *, no_think: bool = False) -> None:
         effort = str(self.cfg.get("lm_reasoning_effort", "auto") or "auto").strip().lower()
@@ -370,10 +371,7 @@ class LMStudioClient:
         response_schema: Optional[Dict[str, Any]] = None,
         no_think: bool = False,
     ) -> str:
-        selected_model = str(model or self.pick_model())
-        if selected_model == "local-model":
-            models = self.list_models()
-            selected_model = models[0] if models else selected_model
+        selected_model = self.pick_model(model)
         prepared_system = str(system or "")
         if no_think:
             prepared_system = "no_think. Output the final answer immediately without a long reasoning preamble.\n" + prepared_system

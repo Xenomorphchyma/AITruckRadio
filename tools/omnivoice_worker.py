@@ -8,12 +8,10 @@ from pathlib import Path
 import sys
 import traceback
 
-from omnivoice_render import (
-    apply_ffmpeg_path,
-    append_tail_silence,
-    normalize_ru_tts_text,
-    sanitize_instruct,
-)
+if __package__:
+    from . import omnivoice_render as render
+else:
+    import omnivoice_render as render
 
 
 def jprint(obj: dict) -> None:
@@ -22,8 +20,8 @@ def jprint(obj: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='Persistent OmniVoice worker for AI Truck Radio')
-    ap.add_argument('--model', default='k2-fsa/OmniVoice')
-    ap.add_argument('--device', default='cuda:0', choices=['auto', 'cuda:0', 'cpu'])
+    ap.add_argument('--model', default=render.DEFAULT_MODEL)
+    ap.add_argument('--device', default='auto', choices=['auto', 'cuda:0', 'cpu'])
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -34,7 +32,7 @@ def main() -> int:
     os.environ.setdefault('TORCH_HOME', str(root / '.torch_cache'))
     os.environ.setdefault('HF_HUB_DISABLE_SYMLINKS_WARNING', '1')
     os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')
-    apply_ffmpeg_path(root)
+    render.apply_ffmpeg_path(root)
 
     try:
         import torch
@@ -60,9 +58,12 @@ def main() -> int:
     dtype = torch.float16 if str(device_map).startswith('cuda') else torch.float32
 
     try:
+        args.model = render.ensure_omnivoice_model(args.model, Path(os.environ['HF_HUB_CACHE']))
         print(f'[OmniVoice worker] cuda_available={cuda_available} gpu={gpu_name or "none"}', file=sys.stderr, flush=True)
         print(f'[OmniVoice worker] loading model={args.model} device={device_map} dtype={dtype}', file=sys.stderr, flush=True)
         model = OmniVoice.from_pretrained(args.model, device_map=device_map, dtype=dtype)
+        if model is None:
+            raise RuntimeError('OmniVoice.from_pretrained returned None')
         jprint({'ok': True, 'stage': 'ready', 'device': device_map, 'dtype': str(dtype), 'cuda_available': cuda_available, 'gpu': gpu_name})
     except Exception as e:
         jprint({'ok': False, 'stage': 'load', 'error': repr(e), 'traceback': traceback.format_exc()[-4000:]})
@@ -72,6 +73,7 @@ def main() -> int:
         raw = raw.strip()
         if not raw:
             continue
+        job_id = ''
         try:
             job = json.loads(raw)
             job_id = str(job.get('job_id') or '')
@@ -85,15 +87,15 @@ def main() -> int:
                 pp = root / pp
             normalized_text = text
             if bool(job.get('normalize_ru', True)):
-                normalized_text = normalize_ru_tts_text(text, pp if pp.exists() else None)
+                normalized_text = render.normalize_ru_tts_text(text, pp if pp.is_file() else None)
 
             mode = str(job.get('mode') or 'clone').lower().strip()
             kwargs = {
                 'text': normalized_text,
-                'num_step': int(job.get('steps') or 16),
-                'speed': float(job.get('speed') or 1.0),
+                'num_step': int(job.get('steps', 16)),
+                'speed': float(job.get('speed', 1.0)),
             }
-            instruct = sanitize_instruct(str(job.get('instruct') or '').strip() or None)
+            instruct = render.sanitize_instruct(str(job.get('instruct') or '').strip() or None)
             if mode == 'auto':
                 mode = 'clone' if str(job.get('ref_audio') or '').strip() else 'design'
             if mode == 'clone':
@@ -132,12 +134,12 @@ def main() -> int:
                 if hasattr(audio, 'detach'):
                     audio = audio.detach().cpu().numpy()
             sample_rate = 24000
-            audio = append_tail_silence(audio, sample_rate, int(job.get('tail_silence_ms') or 260))
+            audio = render.append_tail_silence(audio, sample_rate, int(job.get('tail_silence_ms', 260)))
             out.parent.mkdir(parents=True, exist_ok=True)
             sf.write(str(out), audio, sample_rate)
             jprint({'ok': True, 'stage': 'render', 'job_id': job_id, 'out': str(out), 'bytes': out.stat().st_size, 'normalized_text': normalized_text})
         except Exception as e:
-            jprint({'ok': False, 'stage': 'render', 'job_id': locals().get('job_id', ''), 'error': repr(e), 'traceback': traceback.format_exc()[-4000:]})
+            jprint({'ok': False, 'stage': 'render', 'job_id': job_id, 'error': repr(e), 'traceback': traceback.format_exc()[-4000:]})
 
     return 0
 

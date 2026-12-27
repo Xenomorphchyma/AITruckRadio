@@ -6,5 +6,7 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" "tools\use_existing_omnivoice_env.py"
+".venv\Scripts\python.exe" "tools\set_voice_mode.py" omnivoice --reuse
+set "RESULT=%ERRORLEVEL%"
 pause
+exit /b %RESULT%

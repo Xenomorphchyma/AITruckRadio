@@ -141,14 +141,13 @@ def test_audio_runner_streams_output_and_drains_stderr() -> None:
     chunks: list[bytes] = []
     errors: list[str] = []
     ok = runner.stream(
-        [sys.executable, "-c", "import sys;sys.stderr.write('diagnostic'*100000);sys.stdout.buffer.write(b'x'*50000)"],
+        [sys.executable, "-IS", "-c", "import sys;sys.stderr.write('diagnostic'*100000);sys.stdout.buffer.write(b'x'*50000)"],
         stop=threading.Event(),
         skip=threading.Event(),
         publish=chunks.append,
         report_error=errors.append,
-        idle_timeout=2,
     )
-    assert ok is True
+    assert ok is True, errors
     assert b"".join(chunks) == b"x" * 50000
     assert errors == []
 
@@ -162,7 +161,7 @@ def test_audio_runner_stop_interrupts_a_silent_child() -> None:
     thread = threading.Thread(
         target=lambda: result.append(
             runner.stream(
-                [sys.executable, "-c", "import time;time.sleep(30)"],
+                [sys.executable, "-IS", "-c", "import time;time.sleep(30)"],
                 stop=stop,
                 skip=skip,
                 publish=lambda _chunk: None,
@@ -243,15 +242,18 @@ def test_tts_runtime_status_checks_piper_model_and_executable(tmp_path: Path) ->
     assert status["tts_status"] == "on_demand"
 
 
-def test_tts_runtime_status_checks_silero_helper(tmp_path: Path, monkeypatch) -> None:
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
+def test_tts_runtime_status_checks_omnivoice_helper(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(tts_module, "BASE_DIR", tmp_path)
-    tts = TTS({"cache_dir": str(tmp_path / "cache"), "tts_backend": "silero", "piper_python": str(tmp_path / "python.exe")})
+    python = tmp_path / "python.exe"
+    python.write_bytes(b"stub")
+    tts = TTS({"cache_dir": str(tmp_path / "cache"), "tts_backend": "omnivoice",
+               "omnivoice_python": str(python), "omnivoice_persistent_worker": False})
     assert tts.runtime_status()["tts_status"] == "missing_helper"
-    (tools_dir / "silero_render.py").write_text("# test helper", encoding="utf-8")
-    (tmp_path / "python.exe").write_bytes(b"stub")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "omnivoice_render.py").touch()
     assert tts.runtime_status()["tts_ready"] is True
+    tts.cfg["tts_backend"] = "silero"
+    assert tts.runtime_status()["tts_status"] == "unsupported"
 
 
 @pytest.mark.parametrize("event_name", ["stop", "skip", "timeout"])

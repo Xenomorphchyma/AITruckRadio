@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import time
+from threading import Barrier
 
 import pytest
 
@@ -193,18 +193,17 @@ def test_collection_runs_search_jobs_concurrently(tmp_path: Path) -> None:
     cfg["news_agent_queries"] = ["one", "two"]
     cfg["news_agent_official_domains"] = ["official.gov"]
     cfg["news_agent_search_workers"] = 4
-    started = []
+    # All four searches must be in flight together, even on a busy machine.
+    concurrent = Barrier(4, timeout=5)
+    finished = []
 
     def search(query, _timeout, _limit):
-        started.append(query)
-        time.sleep(0.03)
+        concurrent.wait()
+        finished.append(query)
         return []
 
-    before = time.monotonic()
     NewsAgent(cfg, search_fn=search, read_fn=lambda *_: {}, now_fn=lambda: 1000).collect_sources()
-    elapsed = time.monotonic() - before
-    assert len(started) == 4
-    assert elapsed < 0.1
+    assert sorted(finished) == ["one", "site:official.gov one", "site:official.gov two", "two"]
 
 
 def test_two_pass_factcheck_independent_domains_and_official_source(tmp_path: Path) -> None:

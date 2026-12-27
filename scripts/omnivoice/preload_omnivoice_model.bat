@@ -14,5 +14,8 @@ if not exist ".venv_omnivoice\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv_omnivoice\Scripts\python.exe" -c "from huggingface_hub import snapshot_download; snapshot_download('k2-fsa/OmniVoice')"
+rem Prefer the shared main snapshot and leave its revision unchanged.
+".venv_omnivoice\Scripts\python.exe" -B "tools\preload_omnivoice.py"
+set "RESULT=%ERRORLEVEL%"
 pause
+exit /b %RESULT%
